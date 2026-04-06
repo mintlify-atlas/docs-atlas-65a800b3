@@ -1,0 +1,587 @@
+---
+title: TCP
+description: Complete guide to TCP networking in libhv — server and client setup in both C and C++, callbacks, heartbeat, auto-reconnect, protocol unpacking, multi-threading, and broadcast.
+---
+
+libhv provides a full TCP stack from raw low-level `hio_t` access up to high-level `TcpServer` / `TcpClient` C++ classes. Choose the level that fits your application.
+
+## TCP server
+
+<Tabs>
+  <Tab title="C">
+    The top-level helper `hloop_create_tcp_server` creates the listen socket, binds, listens, and registers an accept callback — all in one call.
+
+    <Steps>
+      <Step title="Create the loop and listen socket">
+        ```c
+        #include "hloop.h"
+        #include "hsocket.h"
+
+        static void on_close(hio_t* io) {
+            printf("on_close fd=%d error=%d\n", hio_fd(io), hio_error(io));
+        }
+
+        static void on_recv(hio_t* io, void* buf, int readbytes) {
+            printf("< %.*s", readbytes, (char*)buf);
+            // echo back
+            hio_write(io, buf, readbytes);
+        }
+
+        static void on_accept(hio_t* io) {
+            char peeraddr[SOCKADDR_STRLEN] = {0};
+            printf("accept connfd=%d from %s\n",
+                   hio_fd(io),
+                   SOCKADDR_STR(hio_peeraddr(io), peeraddr));
+
+            hio_setcb_close(io, on_close);
+            hio_setcb_read(io, on_recv);
+            hio_read_start(io); // start watching HV_READ
+        }
+
+        int main() {
+            hloop_t* loop = hloop_new(0);
+
+            hio_t* listenio = hloop_create_tcp_server(loop, "0.0.0.0", 8080, on_accept);
+            if (listenio == NULL) return -1;
+
+            printf("listenfd=%d\n", hio_fd(listenio));
+            hloop_run(loop);
+            hloop_free(&loop);
+            return 0;
+        }
+        ```
+      </Step>
+    </Steps>
+
+    <Note>
+      `hio_write` is **non-blocking** and **thread-safe**. It queues data internally and drains on the next writable event. Check `hio_write_is_complete(io)` (macro: `hio_write_bufsize(io) == 0`) before writing again if you need back-pressure.
+    </Note>
+  </Tab>
+
+  <Tab title="C++">
+    `hv::TcpServer` manages the acceptor loop, an optional pool of worker threads, and a thread-safe channel registry.
+
+    <Steps>
+      <Step title="Create the server and bind a port">
+        ```cpp
+        #include "TcpServer.h"
+        using namespace hv;
+
+        TcpServer srv;
+        int listenfd = srv.createsocket(8080); // bind "0.0.0.0":8080
+        if (listenfd < 0) return -1;
+        printf("listenfd=%d\n", listenfd);
+        ```
+      </Step>
+
+      <Step title="Set callbacks">
+        ```cpp
+        srv.onConnection = [](const SocketChannelPtr& channel) {
+            if (channel->isConnected()) {
+                printf("%s connected  fd=%d id=%d\n",
+                       channel->peeraddr().c_str(),
+                       channel->fd(), channel->id());
+            } else {
+                printf("%s disconnected fd=%d\n",
+                       channel->peeraddr().c_str(), channel->fd());
+            }
+        };
+
+        srv.onMessage = [](const SocketChannelPtr& channel, Buffer* buf) {
+            printf("< %.*s\n", (int)buf->size(), (char*)buf->data());
+            channel->write(buf); // echo
+        };
+
+        srv.onWriteComplete = [](const SocketChannelPtr& channel, Buffer* buf) {
+            // called after all queued data has been flushed
+        };
+        ```
+      </Step>
+
+      <Step title="Configure threads and start">
+        ```cpp
+        srv.setThreadNum(4); // 1 acceptor thread + 4 worker threads
+        srv.setLoadBalance(LB_LeastConnections);
+        srv.start();
+        ```
+      </Step>
+    </Steps>
+
+    **Full example from `TcpServer_test.cpp`:**
+
+    ```cpp
+    #include <iostream>
+    #include "TcpServer.h"
+    using namespace hv;
+
+    int main(int argc, char* argv[]) {
+        int port = atoi(argv[1]);
+
+        TcpServer srv;
+        if (srv.createsocket(port) < 0) return -1;
+
+        srv.onConnection = [](const SocketChannelPtr& channel) {
+            std::string peeraddr = channel->peeraddr();
+            if (channel->isConnected()) {
+                printf("%s connected! connfd=%d id=%d tid=%ld\n",
+                       peeraddr.c_str(), channel->fd(),
+                       channel->id(), currentThreadEventLoop->tid());
+            } else {
+                printf("%s disconnected! connfd=%d id=%d tid=%ld\n",
+                       peeraddr.c_str(), channel->fd(),
+                       channel->id(), currentThreadEventLoop->tid());
+            }
+        };
+
+        srv.onMessage = [](const SocketChannelPtr& channel, Buffer* buf) {
+            printf("< %.*s\n", (int)buf->size(), (char*)buf->data());
+            channel->write(buf); // echo
+        };
+
+        srv.setThreadNum(4);
+        srv.setLoadBalance(LB_LeastConnections);
+        srv.start();
+
+        // Interactive: broadcast typed lines, "stop" to quit
+        std::string str;
+        while (std::getline(std::cin, str)) {
+            if (str == "stop") { srv.stop(); break; }
+            srv.broadcast(str.data(), str.size());
+        }
+        return 0;
+    }
+    ```
+  </Tab>
+</Tabs>
+
+## TCP client
+
+<Tabs>
+  <Tab title="C">
+    Use `hio_create_socket` + `hio_setcb_connect` + `hio_connect` for a raw client, or wrap the pattern in a small struct as shown in `tcp_client_test.c`.
+
+    ```c
+    #include "hloop.h"
+
+    static void on_close(hio_t* io) {
+        printf("disconnected fd=%d error=%d\n", hio_fd(io), hio_error(io));
+    }
+
+    static void on_message(hio_t* io, void* buf, int len) {
+        printf("< %.*s\n", len, (char*)buf);
+    }
+
+    static void on_connect(hio_t* io) {
+        printf("connected fd=%d\n", hio_fd(io));
+        hio_write(io, "hello\r\n", 7);
+        hio_setcb_read(io, on_message);
+        hio_read(io);
+    }
+
+    int main() {
+        hloop_t* loop = hloop_new(HLOOP_FLAG_AUTO_FREE);
+
+        // Connect timeout is 10 s by default
+        hio_t* io = hloop_create_tcp_client(loop, "127.0.0.1", 8080,
+                                            on_connect, on_close);
+        if (io == NULL) return -1;
+
+        hloop_run(loop);
+        return 0;
+    }
+    ```
+
+    For **reconnect** logic in C, use a timer that calls `tcp_client_connect` again after the connection closes:
+
+    ```c
+    static void on_close(hio_t* io) {
+        tcp_client_t* cli = (tcp_client_t*)hevent_userdata(io);
+        cli->connected = 0;
+        if (cli->reconn_setting && reconn_setting_can_retry(cli->reconn_setting)) {
+            uint32_t delay = reconn_setting_calc_delay(cli->reconn_setting);
+            htimer_t* t = htimer_add(cli->loop, reconnect_timer_cb, delay, 1);
+            hevent_set_userdata(t, cli);
+        }
+    }
+    ```
+  </Tab>
+
+  <Tab title="C++">
+    `hv::TcpClient` wraps the connection, reconnect, and unpack logic behind a clean API.
+
+    <Steps>
+      <Step title="Create and connect">
+        ```cpp
+        #include "TcpClient.h"
+        using namespace hv;
+
+        TcpClient cli;
+        int connfd = cli.createsocket(8080, "127.0.0.1");
+        if (connfd < 0) return -1;
+        ```
+      </Step>
+
+      <Step title="Set callbacks">
+        ```cpp
+        cli.onConnection = [&cli](const SocketChannelPtr& channel) {
+            if (channel->isConnected()) {
+                printf("connected to %s fd=%d\n",
+                       channel->peeraddr().c_str(), channel->fd());
+                // Send time string every 3 s
+                setInterval(3000, [channel](TimerID id) {
+                    if (channel->isConnected()) {
+                        channel->write("ping\r\n");
+                    } else {
+                        killTimer(id);
+                    }
+                });
+            } else {
+                printf("disconnected fd=%d\n", channel->fd());
+            }
+        };
+
+        cli.onMessage = [](const SocketChannelPtr& channel, Buffer* buf) {
+            printf("< %.*s\n", (int)buf->size(), (char*)buf->data());
+        };
+        ```
+      </Step>
+
+      <Step title="Start (launches a background thread)">
+        ```cpp
+        cli.start();
+        ```
+      </Step>
+    </Steps>
+
+    **Full example from `TcpClient_test.cpp`:**
+
+    ```cpp
+    #include <iostream>
+    #include "TcpClient.h"
+    #include "htime.h"
+    using namespace hv;
+
+    int main(int argc, char* argv[]) {
+        int port = atoi(argv[1]);
+
+        TcpClient cli;
+        if (cli.createsocket(port) < 0) return -1;
+
+        cli.onConnection = [&cli](const SocketChannelPtr& channel) {
+            if (channel->isConnected()) {
+                printf("connected to %s\n", channel->peeraddr().c_str());
+                setInterval(3000, [channel](TimerID id) {
+                    if (channel->isConnected() && channel->isWriteComplete()) {
+                        char str[DATETIME_FMT_BUFLEN] = {};
+                        datetime_fmt(&datetime_now(), str);
+                        channel->write(str);
+                    } else {
+                        killTimer(id);
+                    }
+                });
+            } else {
+                printf("disconnected\n");
+            }
+        };
+
+        cli.onMessage = [](const SocketChannelPtr& channel, Buffer* buf) {
+            printf("< %.*s\n", (int)buf->size(), (char*)buf->data());
+        };
+
+        // Auto-reconnect: 1 s, 2 s, 4 s … up to 10 s
+        reconn_setting_t reconn;
+        reconn_setting_init(&reconn);
+        reconn.min_delay    = 1000;
+        reconn.max_delay    = 10000;
+        reconn.delay_policy = 2; // exponential
+        cli.setReconnect(&reconn);
+
+        cli.start();
+
+        std::string str;
+        while (std::getline(std::cin, str)) {
+            if (str == "stop") { cli.stop(); break; }
+            cli.send(str);
+        }
+        return 0;
+    }
+    ```
+  </Tab>
+</Tabs>
+
+## Callbacks
+
+| Callback | When it fires |
+|---|---|
+| `onConnection` / `haccept_cb` | New client connected to server |
+| `onConnection` / `hconnect_cb` | Client's outgoing connection established |
+| `onMessage` / `hread_cb` | Data received (may be called multiple times per message without unpacking) |
+| `onWriteComplete` / `hwrite_cb` | Write buffer fully flushed to the kernel |
+| `hclose_cb` | Connection closed (error or clean shutdown) |
+
+In C, set callbacks with:
+
+```c
+hio_setcb_accept  (io, on_accept);
+hio_setcb_connect (io, on_connect);
+hio_setcb_read    (io, on_recv);
+hio_setcb_write   (io, on_write_complete);
+hio_setcb_close   (io, on_close);
+```
+
+## Heartbeat
+
+Use `hio_set_heartbeat` to send periodic keep-alive packets. If the peer stops responding and the keepalive timeout expires, the connection is closed automatically.
+
+```c
+// Send "PING\r\n" every 3 s
+void send_heartbeat(hio_t* io) {
+    static char ping[] = "PING\r\n";
+    hio_write(io, ping, sizeof(ping) - 1);
+}
+
+hio_set_heartbeat(io, 3000, send_heartbeat);
+
+// Set keepalive close timeout (default 75 s)
+hio_set_keepalive_timeout(io, 75000);
+```
+
+In C++ the same applies through the channel:
+
+```cpp
+// After obtaining the hio_t from the channel
+hio_set_heartbeat(channel->io(), 3000, send_heartbeat);
+```
+
+## Auto-reconnect (`reconn_setting_t`)
+
+`reconn_setting_t` controls how a client retries after a disconnection. Three delay policies are available:
+
+| `delay_policy` | Behaviour | Example (min=1 s, max=10 s) |
+|---|---|---|
+| `0` | Fixed | 1, 1, 1… |
+| `1` | Linear | 1, 2, 3… 10, 10… |
+| `2` (default) | Exponential | 1, 2, 4, 8, 10, 10… |
+
+```c
+reconn_setting_t reconn;
+reconn_setting_init(&reconn);  // sets sensible defaults
+reconn.min_delay    = 1000;    // 1 s minimum
+reconn.max_delay    = 10000;   // 10 s maximum
+reconn.delay_policy = 2;       // exponential back-off
+// reconn.max_retry_cnt = 5;   // limit retries (default = INFINITE)
+```
+
+```cpp
+// C++
+cli.setReconnect(&reconn);
+```
+
+## Protocol unpacking (`unpack_setting_t`)
+
+Without unpacking, `on_recv` / `onMessage` may deliver partial or coalesced messages because TCP is a byte stream. `unpack_setting_t` tells libhv how to find complete message boundaries before firing the callback.
+
+Three modes are available:
+
+<Tabs>
+  <Tab title="Fixed length">
+    Every message is exactly `fixed_length` bytes.
+
+    ```c
+    unpack_setting_t setting;
+    memset(&setting, 0, sizeof(setting));
+    setting.mode         = UNPACK_BY_FIXED_LENGTH;
+    setting.fixed_length = 64; // each message is 64 bytes
+    setting.package_max_length = DEFAULT_PACKAGE_MAX_LENGTH; // 2 MB cap
+
+    hio_set_unpack(io, &setting);
+    ```
+  </Tab>
+
+  <Tab title="Delimiter">
+    Messages are separated by a byte sequence (e.g. `\r\n` for line-based text protocols).
+
+    ```c
+    unpack_setting_t setting;
+    memset(&setting, 0, sizeof(setting));
+    setting.mode               = UNPACK_BY_DELIMITER;
+    setting.package_max_length = DEFAULT_PACKAGE_MAX_LENGTH;
+    setting.delimiter[0]       = '\r';
+    setting.delimiter[1]       = '\n';
+    setting.delimiter_bytes    = 2;
+
+    hio_set_unpack(io, &setting);
+    ```
+
+    This is exactly how the FTP / HTTP line-reader works. libhv also exposes convenience macros:
+
+    ```c
+    hio_readline(io);    // read until '\n'
+    hio_readstring(io);  // read until '\0'
+    hio_readbytes(io, n);// read exactly n bytes then fire callback once
+    ```
+  </Tab>
+
+  <Tab title="Length field">
+    A field in the message header encodes the body length. The most flexible mode; used by binary protocols (gRPC, MQTT, custom binary frames).
+
+    ```c
+    // Example: 5-byte header = 1 flags byte + 4-byte big-endian body length
+    unpack_setting_t setting;
+    memset(&setting, 0, sizeof(setting));
+    setting.mode                 = UNPACK_BY_LENGTH_FIELD;
+    setting.package_max_length   = DEFAULT_PACKAGE_MAX_LENGTH;
+    setting.body_offset          = 5;  // header size
+    setting.length_field_offset  = 1;  // offset of length field within header
+    setting.length_field_bytes   = 4;  // length field is 4 bytes wide
+    setting.length_field_coding  = ENCODE_BY_BIG_ENDIAN;
+    setting.length_adjustment    = 0;  // length field encodes body only
+
+    hio_set_unpack(io, &setting);
+    ```
+
+    **MQTT** example (variable-length int in byte 1):
+
+    ```c
+    unpack_setting_t mqtt = {
+        .mode                = UNPACK_BY_LENGTH_FIELD,
+        .package_max_length  = DEFAULT_PACKAGE_MAX_LENGTH,
+        .body_offset         = 2,
+        .length_field_offset = 1,
+        .length_field_bytes  = 1,
+        .length_field_coding = ENCODE_BY_VARINT,
+    };
+    ```
+
+    **gRPC** example (5-byte header: compressed flag + 4-byte big-endian length):
+
+    ```c
+    unpack_setting_t grpc = {
+        .mode                = UNPACK_BY_LENGTH_FIELD,
+        .package_max_length  = DEFAULT_PACKAGE_MAX_LENGTH,
+        .body_offset         = 5,
+        .length_field_offset = 1,
+        .length_field_bytes  = 4,
+        .length_field_coding = ENCODE_BY_BIG_ENDIAN,
+    };
+    ```
+  </Tab>
+</Tabs>
+
+Apply the same `unpack_setting_t` to every connection on a server using `TcpServer::setUnpack`:
+
+```cpp
+unpack_setting_t setting;
+// ... configure as above ...
+srv.setUnpack(&setting);
+```
+
+<Warning>
+The lifetime of `unpack_setting_t` must outlast all `hio_t` objects that reference it. For server-wide settings, declare it as a global or allocate it on the heap.
+</Warning>
+
+## Multi-threading
+
+`TcpServer` uses a 1-acceptor + N-worker model:
+
+```cpp
+// 1 acceptor thread + 4 worker threads
+srv.setThreadNum(4);
+
+// Load balancing strategy
+srv.setLoadBalance(LB_LeastConnections); // default: LB_RoundRobin
+```
+
+Available `load_balance_e` values: `LB_RoundRobin`, `LB_Random`, `LB_LeastConnections`, `LB_IpHash`, `LB_UrlHash`.
+
+`TcpServer::start()` launches all threads and blocks until they are all running (pass `false` for non-blocking start).
+
+## Broadcast
+
+`TcpServer::broadcast` is **thread-safe**; it acquires the channel map lock and calls `channel->write` on each connection.
+
+```cpp
+// Broadcast a raw buffer
+srv.broadcast("hello everyone\n", 15);
+
+// Broadcast a std::string
+srv.broadcast(std::string("hello\n"));
+
+// Custom broadcast with filtering (e.g. skip disconnected channels)
+srv.foreachChannel([](const SocketChannelPtr& ch) {
+    if (ch->isConnected()) {
+        ch->write("broadcast\n");
+    }
+});
+```
+
+In C, iterate over connections manually using your own container protected by a mutex, then call `hio_write` (which is thread-safe).
+
+## TLS/SSL
+
+<Tabs>
+  <Tab title="C">
+    ```c
+    // Server
+    hio_t* listenio = hloop_create_ssl_server(loop, "0.0.0.0", 443, on_accept);
+
+    hssl_ctx_opt_t opt;
+    memset(&opt, 0, sizeof(opt));
+    opt.crt_file    = "cert/server.crt";
+    opt.key_file    = "cert/server.key";
+    opt.endpoint    = HSSL_SERVER;
+    opt.verify_peer = 0;
+    hio_new_ssl_ctx(listenio, &opt);
+    ```
+  </Tab>
+
+  <Tab title="C++">
+    ```cpp
+    // Server
+    hssl_ctx_opt_t opt;
+    memset(&opt, 0, sizeof(opt));
+    opt.crt_file    = "cert/server.crt";
+    opt.key_file    = "cert/server.key";
+    opt.verify_peer = 0;
+    srv.withTLS(&opt);
+
+    // Client
+    cli.withTLS(); // use system CA bundle
+    ```
+  </Tab>
+</Tabs>
+
+## TCP proxy server
+
+`hio_setup_tcp_upstream` wires two `hio_t` handles together so data read from one is automatically written to the other, with proper back-pressure handling via `hio_read_upstream_on_write_complete`.
+
+```c
+// examples/tcp_proxy_server.c pattern
+static void on_accept(hio_t* io) {
+    // Connect to the backend and set up bidirectional forwarding
+    hio_t* upstream = hio_setup_tcp_upstream(io, "127.0.0.1", 8080, /*ssl=*/0);
+    // That's it — libhv handles the rest
+}
+
+int main() {
+    hloop_t* loop = hloop_new(0);
+    hloop_create_tcp_server(loop, "0.0.0.0", 2222, on_accept);
+    hloop_run(loop);
+    hloop_free(&loop);
+    return 0;
+}
+```
+
+For SSL upstream: use `hio_setup_ssl_upstream(io, host, port)` (a macro alias).
+
+## Connection timeouts
+
+```c
+hio_set_connect_timeout(io, 5000);    // 5 s to establish TCP connection
+hio_set_read_timeout   (io, 30000);   // close if no data received for 30 s
+hio_set_write_timeout  (io, 10000);   // close if write stalls for 10 s
+hio_set_close_timeout  (io, 60000);   // force-close after 60 s (linger)
+hio_set_keepalive_timeout(io, 75000); // TCP keep-alive idle timeout
+```
+
+All timeouts trigger `hclose_cb` when they expire.

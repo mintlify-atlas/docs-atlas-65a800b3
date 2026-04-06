@@ -1,0 +1,526 @@
+---
+title: 'HTTP client'
+description: 'Make HTTP requests in libhv using the requests API, the axios API, or the raw HttpClient class.'
+keywords: ['http client', 'requests', 'axios', 'async', 'file upload', 'file download', 'proxy', 'https']
+---
+
+libhv provides three levels of HTTP client API, from the highest-level one-liner helpers to a low-level connection interface:
+
+| API | Header | Style |
+|---|---|---|
+| `requests::get/post/…` | `requests.h` | Python-requests inspired, synchronous |
+| `axios::get/post/…` | `axios.h` | JS-axios inspired, JSON-native |
+| `hv::HttpClient` | `HttpClient.h` | Reusable connection, sync + async |
+| `http_client_send` / `http_client_send_async` | `HttpClient.h` | C API, top-level helpers |
+
+<Note>
+HTTPS requires building libhv with a TLS backend. See the [SSL/TLS guide](/guides/ssl-tls) for build instructions.
+</Note>
+
+## requests API
+
+Inspired by Python's `requests` library. Each function creates a client, sends one request, and returns a `shared_ptr<HttpResponse>` (or `NULL` on error).
+
+<Tabs>
+
+<Tab title="Basic methods">
+```cpp
+#include "requests.h"
+
+// GET
+auto resp = requests::get("http://127.0.0.1:8080/ping");
+if (resp == NULL) {
+    printf("request failed!\n");
+} else {
+    printf("%d %s\n", resp->status_code, resp->status_message());
+    printf("%s\n", resp->body.c_str());
+}
+
+// POST with a body
+auto resp2 = requests::post("http://127.0.0.1:8080/echo", "hello,world!");
+
+// PUT / PATCH / DELETE / HEAD
+auto resp3 = requests::put   ("http://127.0.0.1:8080/items/1", body);
+auto resp4 = requests::patch ("http://127.0.0.1:8080/items/1", body);
+auto resp5 = requests::Delete("http://127.0.0.1:8080/items/1");
+auto resp6 = requests::head  ("http://127.0.0.1:8080/items/1");
+```
+</Tab>
+
+<Tab title="Custom headers and JSON body">
+```cpp
+#include "requests.h"
+using namespace hv;
+
+// POST JSON
+Json jbody;
+jbody["user"] = "admin";
+jbody["pswd"] = "123456";
+
+http_headers headers;
+headers["Content-Type"] = "application/json";
+
+auto resp = requests::post(
+    "http://127.0.0.1:8080/echo",
+    jbody.dump(),
+    headers
+);
+```
+</Tab>
+
+<Tab title="Async callback">
+```cpp
+#include "requests.h"
+
+auto req = std::make_shared<HttpRequest>();
+req->url    = "http://127.0.0.1:8080/echo";
+req->method = HTTP_POST;
+req->body   = "This is an async request.";
+req->timeout = 10;
+
+requests::async(req, [](const HttpResponsePtr& resp) {
+    if (resp == NULL) {
+        printf("request failed!\n");
+    } else {
+        printf("%d %s\n", resp->status_code, resp->status_message());
+        printf("%s\n", resp->body.c_str());
+    }
+});
+```
+</Tab>
+
+</Tabs>
+
+## axios API
+
+Inspired by JavaScript's axios library. Accepts either a JSON string or a `nlohmann::json` object describing the full request. Particularly convenient for building requests programmatically.
+
+<Tabs>
+
+<Tab title="JSON string (sync)">
+```cpp
+#include "axios.h"
+
+const char* strReq = R"({
+    "method": "POST",
+    "url": "http://127.0.0.1:8080/echo",
+    "timeout": 10,
+    "params": {
+        "page_no": "1",
+        "page_size": "10"
+    },
+    "headers": {
+        "Content-Type": "application/json"
+    },
+    "body": {
+        "app_id": "123456",
+        "app_secret": "abcdefg"
+    }
+})";
+
+auto resp = axios::axios(strReq);
+if (resp == NULL) {
+    printf("request failed!\n");
+} else {
+    printf("%s\n", resp->body.c_str());
+}
+```
+</Tab>
+
+<Tab title="Method helpers">
+```cpp
+#include "axios.h"
+
+// GET with extra params/headers in the config string
+auto resp = axios::get("http://127.0.0.1:8080/get", R"({"params":{"q":"test"}})");
+
+// POST
+auto resp2 = axios::post("http://127.0.0.1:8080/echo", R"({"body":"hello"})");
+
+// PUT / PATCH / DELETE / HEAD
+axios::put   ("http://127.0.0.1:8080/items/1", strConfig);
+axios::patch ("http://127.0.0.1:8080/items/1", strConfig);
+axios::Delete("http://127.0.0.1:8080/items/1");
+axios::head  ("http://127.0.0.1:8080/items/1");
+```
+</Tab>
+
+<Tab title="Async callback">
+```cpp
+#include "axios.h"
+
+int finished = 0;
+axios::axios(strReq, [&finished](const HttpResponsePtr& resp) {
+    if (resp == NULL) {
+        printf("request failed!\n");
+    } else {
+        printf("%s\n", resp->body.c_str());
+    }
+    finished = 1;
+});
+
+// Wait for completion (in a real app use a semaphore or condition variable)
+while (!finished) hv_sleep(1);
+```
+</Tab>
+
+</Tabs>
+
+### axios JSON field reference
+
+| Field | Type | Description |
+|---|---|---|
+| `url` | string | Request URL |
+| `method` | string | `"GET"`, `"POST"`, `"PUT"`, etc. |
+| `timeout` | number | Timeout in seconds |
+| `params` | object | URL query parameters |
+| `headers` | object | Request headers |
+| `body` or `data` | object or string | Request body; object is serialised to JSON |
+
+## `hv::HttpClient` class
+
+`HttpClient` is a reusable client that holds a persistent connection, making it efficient for repeated requests to the same host. It supports both synchronous and asynchronous sends.
+
+### Synchronous use
+
+```cpp
+#include "HttpClient.h"
+using namespace hv;
+
+HttpClient cli;
+
+// Sync request
+HttpRequest req;
+req.method = HTTP_POST;
+req.url    = "http://127.0.0.1:8080/echo";
+req.headers["Connection"] = "keep-alive";
+req.body   = "This is a sync request.";
+req.timeout = 10;
+
+HttpResponse resp;
+int ret = cli.send(&req, &resp);
+if (ret != 0) {
+    printf("request failed!\n");
+} else {
+    printf("%d %s\n", resp.status_code, resp.status_message());
+    printf("%s\n", resp.body.c_str());
+}
+```
+
+### Asynchronous use
+
+```cpp
+HttpClient cli;
+
+auto req = std::make_shared<HttpRequest>();
+req->method = HTTP_POST;
+req->url    = "http://127.0.0.1:8080/echo";
+req->headers["Connection"] = "keep-alive";
+req->body   = "This is an async request.";
+req->timeout = 10;
+
+cli.sendAsync(req, [](const HttpResponsePtr& resp) {
+    if (resp == NULL) {
+        printf("request failed!\n");
+    } else {
+        printf("%d %s\n", resp->status_code, resp->status_message());
+        printf("%s\n", resp->body.c_str());
+    }
+});
+```
+
+`sendAsync` starts an internal `EventLoopThread` on the first call and reuses it for subsequent requests. Call `http_client_del` (or let the `HttpClient` destructor run) to tear it down.
+
+### Common configuration
+
+```cpp
+// Timeout (seconds)
+cli.setTimeout(30);
+
+// Persistent headers sent with every request
+cli.setHeader("Authorization", "Bearer my_token");
+cli.setHeader("Accept",        "application/json");
+cli.delHeader("Authorization");
+cli.clearHeaders();
+```
+
+## Request object reference
+
+`HttpRequest` fields most relevant to clients:
+
+| Field / method | Description |
+|---|---|
+| `req.method` | `HTTP_GET`, `HTTP_POST`, `HTTP_PUT`, … |
+| `req.url` | Full URL (`http://host:port/path?query`) |
+| `req.headers` | `std::map<string,string>` (case-insensitive) |
+| `req.body` | Raw body string |
+| `req.query_params` | `std::map<string,string>` appended to URL |
+| `req.timeout` | Request timeout (seconds, default 60) |
+| `req.connect_timeout` | Connection timeout (seconds, default 10) |
+| `req.SetParam("k","v")` | Add a query parameter |
+| `req.Json(obj)` | Set JSON body (`Content-Type: application/json`) |
+| `req.SetBasicAuth(u,p)` | Add `Authorization: Basic …` header |
+| `req.SetBearerTokenAuth(t)` | Add `Authorization: Bearer …` header |
+| `req.AllowRedirect(true)` | Follow HTTP 3xx redirects |
+| `req.SetRetry(count, delay_ms)` | Retry on failure (async client only) |
+
+## Response object reference
+
+| Field / method | Description |
+|---|---|
+| `resp->status_code` | Integer status code (200, 404, …) |
+| `resp->status_message()` | Status reason phrase ("OK", "Not Found", …) |
+| `resp->headers` | Response header map |
+| `resp->body` | Response body string |
+| `resp->GetHeader("X-Foo")` | Read a single header |
+| `resp->GetJson()` | Parse body as `hv::Json` |
+| `resp->ContentType()` | `http_content_type` enum |
+| `resp->ContentLength()` | Body size in bytes |
+
+## File upload
+
+<Tabs>
+
+<Tab title="uploadFile (whole file in memory)">
+Reads the entire file into memory before sending. Suitable for small files.
+
+```cpp
+#include "requests.h"
+
+// POST the file with Content-Type inferred from the extension
+auto resp = requests::uploadFile(
+    "http://127.0.0.1:8080/upload",
+    "photo.jpg"
+);
+if (resp == NULL) {
+    printf("uploadFile failed!\n");
+} else {
+    printf("%d\n", resp->status_code);
+}
+```
+</Tab>
+
+<Tab title="uploadFormFile (multipart)">
+Sends the file as a `multipart/form-data` field, optionally with additional form parameters.
+
+```cpp
+#include "requests.h"
+
+std::map<std::string, std::string> params;
+params["user"] = "admin";
+params["pswd"] = "123456";
+
+auto resp = requests::uploadFormFile(
+    "http://127.0.0.1:8080/echo",
+    "avatar",       // form field name
+    "avatar.jpg",   // local file path
+    params
+);
+```
+</Tab>
+
+<Tab title="uploadLargeFile (streaming)">
+Streams the file in 40 KB chunks without loading it all into memory. Supports a progress callback.
+
+```cpp
+#include "requests.h"
+
+auto resp = requests::uploadLargeFile(
+    "http://127.0.0.1:8080/upload",
+    "large_video.mp4",
+    [](size_t sent, size_t total) {
+        printf("upload progress: %zu / %zu bytes\n", sent, total);
+    }
+);
+```
+</Tab>
+
+<Tab title="uploadLargeFormFile (streaming multipart)">
+Streaming multipart upload — memory-efficient for large files sent as form data.
+
+```cpp
+#include "requests.h"
+
+std::map<std::string, std::string> params;
+params["description"] = "my video";
+
+auto resp = requests::uploadLargeFormFile(
+    "http://127.0.0.1:8080/upload",
+    "file",             // form field name
+    "large_video.mp4",  // local file path
+    params,
+    [](size_t sent, size_t total) {
+        printf("%zu / %zu\n", sent, total);
+    }
+);
+```
+</Tab>
+
+</Tabs>
+
+## File download
+
+`requests::downloadFile` streams the response body directly to disk and renames to the final path only after a successful, complete download:
+
+```cpp
+#include "requests.h"
+
+size_t filesize = requests::downloadFile(
+    "http://example.com/archive.zip",
+    "archive.zip",
+    [](size_t received, size_t total) {
+        if (total > 0) {
+            printf("%.1f%%\n", 100.0 * received / total);
+        }
+    }
+);
+
+if (filesize == 0) {
+    printf("download failed\n");
+} else {
+    printf("downloaded %zu bytes\n", filesize);
+}
+```
+
+The file is written to `archive.zip.download` during transfer and renamed to `archive.zip` only on success. An incomplete file is deleted automatically.
+
+## HTTPS
+
+HTTPS works out of the box — just use an `https://` URL and build with a TLS backend:
+
+```cpp
+// make clean && make WITH_OPENSSL=yes
+auto resp = requests::get("https://www.example.com/");
+```
+
+To verify a server's certificate against a custom CA, configure the SSL context on an `HttpClient` instance:
+
+```cpp
+#include "HttpClient.h"
+using namespace hv;
+
+HttpClient cli;
+
+hssl_ctx_opt_t opt;
+memset(&opt, 0, sizeof(opt));
+opt.ca_file     = "cert/cacert.pem";
+opt.verify_peer = 1;
+opt.endpoint    = HSSL_CLIENT;
+cli.newSslCtx(&opt);
+
+HttpRequest req;
+req.url    = "https://127.0.0.1:8443/ping";
+req.method = HTTP_GET;
+HttpResponse resp;
+cli.send(&req, &resp);
+```
+
+See the [SSL/TLS guide](/guides/ssl-tls) for mutual TLS configuration.
+
+## Proxy support
+
+<Tabs>
+
+<Tab title="HTTP proxy">
+```cpp
+#include "HttpClient.h"
+using namespace hv;
+
+HttpClient cli;
+cli.setHttpProxy("127.0.0.1", 8888);
+
+HttpRequest req;
+req.method = HTTP_GET;
+req.url    = "http://httpbin.org/get";
+HttpResponse resp;
+cli.send(&req, &resp);
+```
+</Tab>
+
+<Tab title="HTTPS proxy">
+```cpp
+HttpClient cli;
+cli.setHttpsProxy("127.0.0.1", 8888); // CONNECT tunnel
+
+HttpRequest req;
+req.method = HTTP_GET;
+req.url    = "https://httpbin.org/get";
+HttpResponse resp;
+cli.send(&req, &resp);
+```
+</Tab>
+
+<Tab title="No-proxy list">
+```cpp
+HttpClient cli;
+cli.setHttpProxy("proxy.corp", 3128);
+cli.addNoProxy("internal.corp"); // bypass proxy for this host
+```
+</Tab>
+
+</Tabs>
+
+## Low-level connection API
+
+Use the low-level API when you need full control over the connection lifecycle — for example, to stream a large request body manually:
+
+```cpp
+#include "HttpClient.h"
+using namespace hv;
+
+HttpClient cli;
+
+// 1. Connect
+int connfd = cli.connect("127.0.0.1", 8080, /*https=*/0, /*timeout_s=*/10);
+if (connfd < 0) { /* handle error */ }
+
+// 2. Build and send headers
+HttpRequest req;
+req.method = HTTP_POST;
+req.url    = "http://127.0.0.1:8080/upload";
+req.SetHeader("Content-Length", "1024");
+cli.sendHeader(&req);
+
+// 3. Stream data
+char buf[256];
+for (int i = 0; i < 4; ++i) {
+    memset(buf, 'A' + i, sizeof(buf));
+    cli.sendData(buf, sizeof(buf));
+}
+
+// 4. Receive response
+HttpResponse resp;
+cli.recvResponse(&resp);
+printf("%d\n", resp.status_code);
+
+// 5. Close
+cli.close();
+```
+
+## Top-level C API
+
+For one-shot requests without instantiating an `HttpClient`:
+
+```cpp
+#include "HttpClient.h"
+
+// Synchronous
+HttpRequest req;
+req.method = HTTP_GET;
+req.url    = "http://www.example.com";
+HttpResponse resp;
+int ret = http_client_send(&req, &resp);
+if (ret != 0) {
+    printf("error: %s (%d)\n", http_client_strerror(ret), ret);
+} else {
+    printf("%s\n", resp.Dump(true, true).c_str());
+}
+
+// Asynchronous (uses a process-wide default async client)
+auto preq = std::make_shared<HttpRequest>();
+preq->method = HTTP_GET;
+preq->url    = "http://www.example.com";
+http_client_send_async(preq, [](const HttpResponsePtr& resp) {
+    if (resp) printf("%d\n", resp->status_code);
+});
+```

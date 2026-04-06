@@ -1,0 +1,458 @@
+---
+title: 'TcpClient'
+description: 'Asynchronous TCP client with automatic reconnection, SSL/TLS support, and protocol unpacking.'
+---
+
+`TcpClient` is a C++ class in the `hv` namespace that manages a single outbound TCP connection on a dedicated `EventLoopThread`. It supports automatic reconnection with configurable back-off, TLS, and protocol framing via `unpack_setting_t`.
+
+The class hierarchy is:
+
+```
+TcpClientTmpl<TSocketChannel>  (owns its EventLoopThread)
+  └─ TcpClientEventLoopTmpl<TSocketChannel>  (core logic)
+```
+
+`TcpClient` is a `typedef` for `TcpClientTmpl<SocketChannel>`.
+
+---
+
+## Constructor
+
+```cpp
+// evpp/TcpClient.h
+TcpClient(EventLoopPtr loop = NULL)
+```
+
+<ParamField path="loop" type="EventLoopPtr" default="NULL">
+  An existing event loop to reuse. When `NULL` (the default), `TcpClient` creates and owns its own `EventLoopThread`.
+</ParamField>
+
+---
+
+## Socket lifecycle
+
+### createsocket
+
+```cpp
+int createsocket(int remote_port, const char* remote_host = "127.0.0.1")
+```
+
+Creates the client socket and resolves the remote address. Does **not** connect — call `start()` to initiate the connection.
+
+<ParamField path="remote_port" type="int" required>
+  Port number on the remote server.
+</ParamField>
+<ParamField path="remote_host" type="const char*" default="127.0.0.1">
+  Hostname or IP address of the remote server. DNS resolution is performed here.
+</ParamField>
+
+**Returns** the socket file descriptor (`>= 0`) on success, or a negative error code.
+
+<Note>
+  By default the socket is not bound to a local port. If you need a fixed local port, call `bind()` after `createsocket()`.
+</Note>
+
+---
+
+### bind
+
+```cpp
+int bind(int local_port, const char* local_host = "0.0.0.0")
+```
+
+Binds the client socket to a specific local address. Call after `createsocket()` and before `start()`.
+
+---
+
+### closesocket
+
+```cpp
+void closesocket()
+```
+
+Closes the connection asynchronously (thread-safe). If `setReconnect()` is active, the reconnect logic is disabled before closing.
+
+---
+
+## Client lifecycle
+
+### start
+
+```cpp
+void start(bool wait_threads_started = true)
+```
+
+Starts the event loop thread and initiates the connection. Thread-safe. If the thread is already running (e.g., after a previous `start()`), only a new `startConnect()` is posted to the loop.
+
+<ParamField path="wait_threads_started" type="bool" default="true">
+  When `true`, blocks until the event loop thread is running and the connect attempt has been posted.
+</ParamField>
+
+---
+
+### stop
+
+```cpp
+void stop(bool wait_threads_stopped = true)
+```
+
+Closes the connection and stops the event loop thread. Thread-safe.
+
+<ParamField path="wait_threads_stopped" type="bool" default="true">
+  When `true`, blocks until the event loop thread has exited.
+</ParamField>
+
+---
+
+### isConnected
+
+```cpp
+bool isConnected()
+```
+
+Returns `true` when the underlying channel is in the `CONNECTED` state.
+
+---
+
+## Sending data
+
+All `send` overloads are thread-safe and return immediately if not connected (`-1`).
+
+```cpp
+int send(const void* data, int size)
+int send(Buffer* buf)
+int send(const std::string& str)
+```
+
+<ParamField path="data" type="const void*" required>
+  Pointer to the bytes to transmit.
+</ParamField>
+<ParamField path="size" type="int" required>
+  Number of bytes to transmit.
+</ParamField>
+
+**Returns** the number of bytes accepted by the write queue, or `-1` if not connected.
+
+---
+
+## Configuration
+
+### setConnectTimeout
+
+```cpp
+void setConnectTimeout(int ms)
+```
+
+Sets the connection timeout. If the TCP handshake does not complete within `ms` milliseconds, the connection is closed and `onConnection` is called with a disconnected channel.
+
+Default: `HIO_DEFAULT_CONNECT_TIMEOUT` (10 000 ms).
+
+---
+
+### setReconnect
+
+```cpp
+void setReconnect(reconn_setting_t* setting)
+```
+
+Enables automatic reconnection. After a disconnection, the client waits for the computed delay and then calls `startConnect()` again, resolving DNS each time after the first retry.
+
+Pass `NULL` to disable reconnection.
+
+<ParamField path="setting" type="reconn_setting_t*">
+  Pointer to a `reconn_setting_t` struct. See the [`reconn_setting_t` reference](#reconn_setting_t) below.
+</ParamField>
+
+---
+
+### withTLS
+
+```cpp
+int withTLS(hssl_ctx_opt_t* opt = NULL)
+```
+
+Enables SSL/TLS on the client. Call before `start()`.
+
+<ParamField path="opt" type="hssl_ctx_opt_t*" default="NULL">
+  Pointer to a populated `hssl_ctx_opt_t` struct. When `NULL`, TLS is enabled with default settings (no client certificate verification).
+
+  Key fields:
+
+  | Field | Type | Description |
+  |---|---|---|
+  | `crt_file` | `const char*` | Client certificate path (PEM), if required by the server |
+  | `key_file` | `const char*` | Client private key path (PEM) |
+  | `verify_peer` | `int` | `1` to verify the server certificate |
+</ParamField>
+
+**Returns** `0` always.
+
+---
+
+### setUnpack
+
+```cpp
+void setUnpack(unpack_setting_t* setting)
+```
+
+Configures protocol framing so that `onMessage` receives complete messages. Applied to the channel on connect. Pass `NULL` to disable.
+
+See [`unpack_setting_t`](/api/tcp-server#unpack_setting_t) for full field reference.
+
+---
+
+### loop
+
+```cpp
+const EventLoopPtr& loop()
+```
+
+Returns the client's event loop. Use this to schedule timers that run on the same thread as the client.
+
+---
+
+## Callbacks
+
+Assign these public function objects before calling `start()`.
+
+```cpp
+std::function<void(const SocketChannelPtr&)>          onConnection;
+std::function<void(const SocketChannelPtr&, Buffer*)> onMessage;
+std::function<void(const SocketChannelPtr&, Buffer*)> onWriteComplete;
+```
+
+### onConnection
+
+Called on both connect and disconnect. Use `channel->isConnected()` to distinguish. Also called on each reconnect attempt's outcome.
+
+```cpp
+cli.onConnection = [](const SocketChannelPtr& channel) {
+    if (channel->isConnected()) {
+        printf("connected to %s fd=%d\n",
+               channel->peeraddr().c_str(), channel->fd());
+    } else {
+        printf("disconnected from %s\n", channel->peeraddr().c_str());
+    }
+};
+```
+
+### onMessage
+
+Called when data is received. With `setUnpack()` active, `buf` contains exactly one complete protocol message.
+
+```cpp
+cli.onMessage = [](const SocketChannelPtr& channel, Buffer* buf) {
+    printf("< %.*s\n", (int)buf->size(), (char*)buf->data());
+};
+```
+
+### onWriteComplete
+
+Called after all data for a single `send()` call has been flushed to the kernel. Check `channel->isWriteComplete()` to determine whether the entire write queue is empty.
+
+---
+
+## reconn\_setting\_t
+
+Defined in `event/hloop.h`.
+
+```c
+typedef struct reconn_setting_s {
+    uint32_t min_delay;      // ms — minimum (and initial) reconnect delay
+    uint32_t max_delay;      // ms — maximum reconnect delay
+    uint32_t cur_delay;      // ms — current computed delay (read-only)
+    uint32_t delay_policy;   // 0=fixed, 1=linear, other=exponential
+    uint32_t max_retry_cnt;  // INFINITE = retry forever
+    uint32_t cur_retry_cnt;  // current attempt counter (read-only)
+} reconn_setting_t;
+```
+
+**Initialise with defaults** (1 s min, 60 s max, exponential back-off, infinite retries):
+
+```c
+reconn_setting_t reconn;
+reconn_setting_init(&reconn);
+```
+
+### Fields
+
+<ParamField path="min_delay" type="uint32_t" default="1000">
+  Initial and minimum reconnect delay in milliseconds.
+</ParamField>
+<ParamField path="max_delay" type="uint32_t" default="60000">
+  Maximum reconnect delay in milliseconds. The computed delay is clamped to this value.
+</ParamField>
+<ParamField path="delay_policy" type="uint32_t" default="2">
+  How the delay grows between retries:
+
+  | Value | Mode | Example (min=1 s, max=10 s) |
+  |---|---|---|
+  | `0` | Fixed | 1, 1, 1, … |
+  | `1` | Linear | 1, 2, 3, …, 10, 10, … |
+  | `2` (or any other) | Exponential (multiply by `delay_policy`) | 1, 2, 4, 8, 10, 10, … |
+</ParamField>
+<ParamField path="max_retry_cnt" type="uint32_t" default="INFINITE">
+  Maximum number of reconnect attempts. `INFINITE` means retry forever.
+</ParamField>
+
+### Utility functions
+
+```c
+void reconn_setting_init(reconn_setting_t* reconn);   // initialise with defaults
+void reconn_setting_reset(reconn_setting_t* reconn);  // reset counters after successful connect
+```
+
+---
+
+## C API
+
+Declared in `event/hloop.h`.
+
+### hloop\_create\_tcp\_client
+
+```c
+hio_t* hloop_create_tcp_client(hloop_t* loop, const char* host, int port,
+                                hconnect_cb connect_cb, hclose_cb close_cb);
+```
+
+Creates a TCP client socket, sets the connect and close callbacks, and initiates the connection. Returns the `hio_t*` on success or `NULL` on error.
+
+<ParamField path="loop" type="hloop_t*" required>
+  The event loop that will drive the connection.
+</ParamField>
+<ParamField path="host" type="const char*" required>
+  Remote hostname or IP address.
+</ParamField>
+<ParamField path="port" type="int" required>
+  Remote TCP port.
+</ParamField>
+<ParamField path="connect_cb" type="hconnect_cb" required>
+  Called when the connection is established: `void connect_cb(hio_t* io)`.
+</ParamField>
+<ParamField path="close_cb" type="hclose_cb" required>
+  Called when the connection is closed: `void close_cb(hio_t* io)`.
+</ParamField>
+
+**Related low-level helpers:**
+
+```c
+// Configure automatic reconnection on a raw hio_t
+void hio_set_reconnect(hio_t* io, reconn_setting_t* setting);  // (not in hloop.h — use TcpClient::setReconnect)
+
+// Configure a heartbeat on the connection
+void hio_set_heartbeat(hio_t* io, int interval_ms, hio_send_heartbeat_fn fn);
+```
+
+---
+
+## Complete example
+
+Source: `evpp/TcpClient_test.cpp`
+
+```cpp
+#include <iostream>
+#include "TcpClient.h"
+#include "htime.h"
+
+using namespace hv;
+
+int main(int argc, char* argv[]) {
+    if (argc < 2) {
+        printf("Usage: %s remote_port [remote_host]\n", argv[0]);
+        return -10;
+    }
+    int remote_port = atoi(argv[1]);
+    const char* remote_host = argc > 2 ? argv[2] : "127.0.0.1";
+
+    TcpClient cli;
+    int connfd = cli.createsocket(remote_port, remote_host);
+    if (connfd < 0) {
+        return -20;
+    }
+    printf("client connect to port %d, connfd=%d\n", remote_port, connfd);
+
+    cli.onConnection = [&cli](const SocketChannelPtr& channel) {
+        if (channel->isConnected()) {
+            printf("connected to %s fd=%d\n",
+                   channel->peeraddr().c_str(), channel->fd());
+
+            // Send a timestamp every 3 seconds
+            setInterval(3000, [channel](TimerID timerID) {
+                if (channel->isConnected()) {
+                    if (channel->isWriteComplete()) {
+                        char str[DATETIME_FMT_BUFLEN] = {0};
+                        datetime_t dt = datetime_now();
+                        datetime_fmt(&dt, str);
+                        channel->write(str);
+                    }
+                } else {
+                    killTimer(timerID);
+                }
+            });
+        } else {
+            printf("disconnected from %s\n", channel->peeraddr().c_str());
+        }
+
+        if (cli.isReconnect()) {
+            printf("reconnect cnt=%d delay=%d\n",
+                   cli.reconn_setting->cur_retry_cnt,
+                   cli.reconn_setting->cur_delay);
+        }
+    };
+
+    cli.onMessage = [](const SocketChannelPtr& channel, Buffer* buf) {
+        printf("< %.*s\n", (int)buf->size(), (char*)buf->data());
+    };
+
+    // Auto-reconnect: 1 s, 2 s, 4 s, 8 s, 10 s, 10 s, …
+    reconn_setting_t reconn;
+    reconn_setting_init(&reconn);
+    reconn.min_delay = 1000;
+    reconn.max_delay = 10000;
+    reconn.delay_policy = 2;   // exponential
+    cli.setReconnect(&reconn);
+
+    // Optional: enable TLS (no client cert)
+    // cli.withTLS();
+
+    cli.start();
+
+    std::string str;
+    while (std::getline(std::cin, str)) {
+        if (str == "close") {
+            cli.closesocket();
+        } else if (str == "start") {
+            cli.start();
+        } else if (str == "stop") {
+            cli.stop();
+            break;
+        } else {
+            if (!cli.isConnected()) break;
+            cli.send(str);
+        }
+    }
+
+    return 0;
+}
+```
+
+**Build and run:**
+
+```bash
+# Build
+make evpp
+
+# Start the example server first
+bin/TcpServer_test 1234
+
+# Then start the client
+bin/TcpClient_test 1234
+```
+
+---
+
+## See also
+
+- [TcpServer](/api/tcp-server) — Server counterpart
+- [UdpClient](/api/udp-client) — UDP client
+- [`unpack_setting_t`](/api/tcp-server#unpack_setting_t) — Protocol framing reference

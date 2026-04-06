@@ -1,0 +1,898 @@
+---
+title: "I/O Handles"
+description: "API reference for hio_t (C) and Channel / SocketChannel (C++) — reading, writing, SSL, timeouts, unpack, and upstream proxying."
+---
+
+`hio_t` is the core I/O handle in libhv. It wraps a file descriptor and manages non-blocking I/O, callbacks, SSL, timeouts, heartbeats, and message framing (unpack). Every handle lives on exactly one `hloop_t`.
+
+## Callback typedefs
+
+```c
+typedef void (*haccept_cb) (hio_t* io);
+typedef void (*hconnect_cb)(hio_t* io);
+typedef void (*hread_cb)   (hio_t* io, void* buf, int readbytes);
+typedef void (*hwrite_cb)  (hio_t* io, const void* buf, int writebytes);
+typedef void (*hclose_cb)  (hio_t* io);
+typedef void (*hio_send_heartbeat_fn)(hio_t* io);
+```
+
+---
+
+## `hio_type_e`
+
+| Value | Description |
+|-------|-------------|
+| `HIO_TYPE_STDIN` | Standard input. |
+| `HIO_TYPE_STDOUT` | Standard output. |
+| `HIO_TYPE_STDERR` | Standard error. |
+| `HIO_TYPE_STDIO` | Mask for all stdio types. |
+| `HIO_TYPE_FILE` | Regular file. |
+| `HIO_TYPE_PIPE` | Pipe. |
+| `HIO_TYPE_IP` | Raw IP socket. |
+| `HIO_TYPE_SOCK_RAW` | Raw socket mask. |
+| `HIO_TYPE_UDP` | UDP socket. |
+| `HIO_TYPE_KCP` | KCP (reliable UDP) socket. |
+| `HIO_TYPE_DTLS` | DTLS socket. |
+| `HIO_TYPE_SOCK_DGRAM` | Datagram socket mask. |
+| `HIO_TYPE_TCP` | TCP socket. |
+| `HIO_TYPE_SSL` / `HIO_TYPE_TLS` | TLS/SSL stream socket. |
+| `HIO_TYPE_SOCK_STREAM` | Stream socket mask. |
+| `HIO_TYPE_SOCKET` | All socket types mask. |
+
+---
+
+## Event flags
+
+| Constant | Description |
+|----------|-------------|
+| `HV_READ` | `0x0001` — register for readability. |
+| `HV_WRITE` | `0x0004` — register for writability. |
+| `HV_RDWR` | `HV_READ \| HV_WRITE` — both directions. |
+
+---
+
+## Default timeout constants
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `HIO_DEFAULT_CONNECT_TIMEOUT` | `10000` ms | Default connect timeout. |
+| `HIO_DEFAULT_CLOSE_TIMEOUT` | `60000` ms | Default close timeout. |
+| `HIO_DEFAULT_KEEPALIVE_TIMEOUT` | `75000` ms | Default keepalive timeout. |
+| `HIO_DEFAULT_HEARTBEAT_INTERVAL` | `10000` ms | Default heartbeat interval. |
+
+---
+
+## Low-level handle management
+
+### `hio_get`
+
+```c
+hio_t* hio_get(hloop_t* loop, int fd);
+```
+
+Look up or create the `hio_t` for `fd` in `loop`. Returns the same object on repeated calls with the same `fd`.
+
+<ParamField path="loop" type="hloop_t*">
+  The event loop that will own this handle.
+</ParamField>
+<ParamField path="fd" type="int">
+  The file descriptor.
+</ParamField>
+
+**Returns** the existing or newly created `hio_t*`.
+
+---
+
+### `hio_add`
+
+```c
+int hio_add(hio_t* io, hio_cb cb, int events);
+```
+
+Register `io` with the loop and start watching `events`. The callback `cb` is invoked when the events fire.
+
+<ParamField path="io" type="hio_t*">
+  The I/O handle.
+</ParamField>
+<ParamField path="cb" type="hio_cb">
+  Generic event callback (`typedef void (*hio_cb)(hio_t* io)`).
+</ParamField>
+<ParamField path="events" type="int">
+  Bitmask of `HV_READ`, `HV_WRITE`, or `HV_RDWR`. Defaults to `HV_READ`.
+</ParamField>
+
+**Returns** `0` on success, negative on error.
+
+---
+
+### `hio_del`
+
+```c
+int hio_del(hio_t* io, int events);
+```
+
+Stop watching the given `events` on `io`. Defaults to `HV_RDWR` (remove all).
+
+---
+
+### `hio_exists`
+
+```c
+bool hio_exists(hloop_t* loop, int fd);
+```
+
+Return `true` if an `hio_t` for `fd` already exists in `loop`.
+
+---
+
+## I/O handle fields
+
+### `hio_fd`
+
+```c
+int hio_fd(hio_t* io);
+```
+
+Return the underlying file descriptor.
+
+---
+
+### `hio_id`
+
+```c
+uint32_t hio_id(hio_t* io);
+```
+
+Return a unique monotonically-increasing ID for this handle. Use this instead of the fd as a stable identifier; fds can be reused after close.
+
+---
+
+### `hio_type`
+
+```c
+hio_type_e hio_type(hio_t* io);
+```
+
+Return the type of the I/O handle. See [`hio_type_e`](#hio_type_e).
+
+---
+
+### `hio_error`
+
+```c
+int hio_error(hio_t* io);
+```
+
+Return the last error code associated with this handle (e.g. after a failed connect or close).
+
+---
+
+### `hio_localaddr` / `hio_peeraddr`
+
+```c
+struct sockaddr* hio_localaddr(hio_t* io);
+struct sockaddr* hio_peeraddr (hio_t* io);
+```
+
+Return pointers to the local and peer socket addresses. Cast to `sockaddr_in` or `sockaddr_in6` as appropriate.
+
+---
+
+### State predicates
+
+```c
+bool hio_is_opened   (hio_t* io);
+bool hio_is_connected(hio_t* io);
+bool hio_is_closed   (hio_t* io);
+```
+
+---
+
+### `hio_events` / `hio_revents`
+
+```c
+int hio_events (hio_t* io);   // registered events
+int hio_revents(hio_t* io);   // events that actually fired last iteration
+```
+
+---
+
+## Reading
+
+### `hio_read` / `hio_read_start` / `hio_read_stop`
+
+```c
+int hio_read(hio_t* io);
+
+#define hio_read_start(io)  hio_read(io)
+#define hio_read_stop(io)   hio_del(io, HV_READ)
+```
+
+`hio_read` registers `HV_READ` on the loop; the `read_cb` is called each time data arrives. `hio_read_stop` removes the read watch.
+
+---
+
+### `hio_read_once`
+
+```c
+int hio_read_once(hio_t* io);
+```
+
+Read exactly once: starts watching for readability, calls `read_cb`, then automatically stops watching.
+
+---
+
+### `hio_read_until_length`
+
+```c
+int hio_read_until_length(hio_t* io, unsigned int len);
+```
+
+Read until exactly `len` bytes have been received, then call `read_cb` with those bytes. Alias: `hio_readbytes(io, len)` / `hio_read_until(io, len)`.
+
+<ParamField path="len" type="unsigned int">
+  Exact byte count to accumulate before firing `read_cb`.
+</ParamField>
+
+---
+
+### `hio_read_until_delim`
+
+```c
+int hio_read_until_delim(hio_t* io, unsigned char delim);
+```
+
+Read until the delimiter byte appears, then fire `read_cb` (the buffer includes the delimiter). Aliases:
+
+```c
+#define hio_readline(io)   hio_read_until_delim(io, '\n')
+#define hio_readstring(io) hio_read_until_delim(io, '\0')
+```
+
+<ParamField path="delim" type="unsigned char">
+  Byte value that terminates the read.
+</ParamField>
+
+---
+
+## Writing
+
+### `hio_write`
+
+```c
+int hio_write(hio_t* io, const void* buf, size_t len);
+```
+
+Non-blocking, **thread-safe** write. If the socket is not immediately writable, data is buffered internally and sent when the socket becomes writable; `write_cb` is called when the buffer drains.
+
+<ParamField path="io" type="hio_t*">
+  Destination handle.
+</ParamField>
+<ParamField path="buf" type="const void*">
+  Data to send.
+</ParamField>
+<ParamField path="len" type="size_t">
+  Number of bytes.
+</ParamField>
+
+**Returns** the current write-queue buffer size (bytes still pending).
+
+---
+
+### `hio_sendto`
+
+```c
+int hio_sendto(hio_t* io, const void* buf, size_t len, struct sockaddr* addr);
+```
+
+Send a datagram to `addr` (UDP). Set the peer address first with `hio_set_peeraddr` or pass it directly here.
+
+---
+
+### Write buffer helpers
+
+```c
+size_t hio_write_bufsize(hio_t* io);
+
+#define hio_write_is_complete(io)  (hio_write_bufsize(io) == 0)
+```
+
+---
+
+## Closing
+
+### `hio_close`
+
+```c
+int hio_close(hio_t* io);
+```
+
+Close the handle synchronously. Thread-safe. Removes all event watches, closes the fd, and invokes `close_cb`.
+
+---
+
+### `hio_close_async`
+
+```c
+int hio_close_async(hio_t* io);
+```
+
+Post a close event to the loop thread. Use this when calling from another thread and you do not want to block.
+
+---
+
+## Callbacks
+
+### Set callbacks
+
+```c
+void hio_setcb_accept (hio_t* io, haccept_cb  accept_cb);
+void hio_setcb_connect(hio_t* io, hconnect_cb connect_cb);
+void hio_setcb_read   (hio_t* io, hread_cb    read_cb);
+void hio_setcb_write  (hio_t* io, hwrite_cb   write_cb);
+void hio_setcb_close  (hio_t* io, hclose_cb   close_cb);
+```
+
+### Get callbacks
+
+```c
+haccept_cb  hio_getcb_accept (hio_t* io);
+hconnect_cb hio_getcb_connect(hio_t* io);
+hread_cb    hio_getcb_read   (hio_t* io);
+hwrite_cb   hio_getcb_write  (hio_t* io);
+hclose_cb   hio_getcb_close  (hio_t* io);
+```
+
+---
+
+## Context
+
+```c
+void  hio_set_context(hio_t* io, void* ctx);
+void* hio_context(hio_t* io);
+```
+
+Attach arbitrary per-handle application data. Commonly used to associate connection objects with their `hio_t`.
+
+---
+
+## Timeouts
+
+All timeout functions close the connection (fire `close_cb`) when the condition is exceeded.
+
+```c
+// Triggers hclose_cb if connecting takes longer than timeout_ms
+void hio_set_connect_timeout  (hio_t* io, int timeout_ms); // default 10 000 ms
+
+// Triggers hclose_cb if the connection is idle for timeout_ms
+void hio_set_close_timeout    (hio_t* io, int timeout_ms); // default 60 000 ms
+
+// Triggers hclose_cb if no data is received for timeout_ms
+void hio_set_read_timeout     (hio_t* io, int timeout_ms);
+
+// Triggers hclose_cb if a write has not completed within timeout_ms
+void hio_set_write_timeout    (hio_t* io, int timeout_ms);
+
+// Triggers hclose_cb if no read or write occurs within timeout_ms
+void hio_set_keepalive_timeout(hio_t* io, int timeout_ms); // default 75 000 ms
+```
+
+---
+
+## Heartbeat
+
+```c
+typedef void (*hio_send_heartbeat_fn)(hio_t* io);
+
+void hio_set_heartbeat(hio_t* io, int interval_ms, hio_send_heartbeat_fn fn);
+```
+
+Call `fn` every `interval_ms` milliseconds. Typically used to send ping messages.
+
+**Example:**
+```c
+void send_ping(hio_t* io) {
+    static const char msg[] = "PING\r\n";
+    hio_write(io, msg, sizeof(msg) - 1);
+}
+hio_set_heartbeat(io, 3000, send_ping);
+```
+
+---
+
+## SSL / TLS
+
+```c
+int  hio_enable_ssl(hio_t* io);
+bool hio_is_ssl    (hio_t* io);
+
+int  hio_set_ssl    (hio_t* io, hssl_t ssl);
+int  hio_set_ssl_ctx(hio_t* io, hssl_ctx_t ssl_ctx);
+int  hio_new_ssl_ctx(hio_t* io, hssl_ctx_opt_t* opt);
+
+hssl_t     hio_get_ssl    (hio_t* io);
+hssl_ctx_t hio_get_ssl_ctx(hio_t* io);
+
+// For SNI
+int         hio_set_hostname(hio_t* io, const char* hostname);
+const char* hio_get_hostname(hio_t* io);
+```
+
+`hio_enable_ssl` promotes an existing TCP handle to TLS. `hio_new_ssl_ctx` creates and attaches an SSL context from an `hssl_ctx_opt_t` options struct in one call.
+
+---
+
+## Message framing (unpack)
+
+libhv can automatically split the byte stream into application-level messages before delivering them to `read_cb`.
+
+### `unpack_mode_e`
+
+| Value | Description |
+|-------|-------------|
+| `UNPACK_MODE_NONE` | No framing — deliver raw bytes. |
+| `UNPACK_BY_FIXED_LENGTH` | Every message is exactly `fixed_length` bytes. |
+| `UNPACK_BY_DELIMITER` | Messages end with a delimiter byte sequence (e.g. `\r\n`). |
+| `UNPACK_BY_LENGTH_FIELD` | Messages contain a length field in the header. |
+
+### `unpack_coding_e`
+
+| Value | Description |
+|-------|-------------|
+| `ENCODE_BY_VARINT` | Variable-length integer (1 MSB + 7 data bits per byte). |
+| `ENCODE_BY_LITTLE_ENDIAN` | Little-endian multibyte integer. |
+| `ENCODE_BY_BIG_ENDIAN` | Big-endian multibyte integer. |
+| `ENCODE_BY_ASN1` | ASN.1 BER integer encoding. |
+
+### `unpack_setting_t`
+
+```c
+typedef struct unpack_setting_s {
+    unpack_mode_e   mode;
+    unsigned int    package_max_length;  // default 2 MB
+
+    // UNPACK_BY_FIXED_LENGTH
+    unsigned int    fixed_length;
+
+    // UNPACK_BY_DELIMITER
+    unsigned char   delimiter[8];
+    unsigned short  delimiter_bytes;
+
+    // UNPACK_BY_LENGTH_FIELD
+    unsigned short  body_offset;          // head length
+    unsigned short  length_field_offset;
+    unsigned short  length_field_bytes;
+    short           length_adjustment;
+    unpack_coding_e length_field_coding;
+} unpack_setting_t;
+```
+
+### `hio_set_unpack` / `hio_unset_unpack`
+
+```c
+void hio_set_unpack  (hio_t* io, unpack_setting_t* setting);
+void hio_unset_unpack(hio_t* io);
+```
+
+<ParamField path="setting" type="unpack_setting_t*">
+  Pointer to a caller-managed settings struct. Its lifetime must exceed the lifetime of the `hio_t`.
+</ParamField>
+
+**Examples:**
+
+```c
+// FTP: CRLF-delimited text protocol
+unpack_setting_t ftp_setting;
+memset(&ftp_setting, 0, sizeof(ftp_setting));
+ftp_setting.mode = UNPACK_BY_DELIMITER;
+ftp_setting.package_max_length = DEFAULT_PACKAGE_MAX_LENGTH;
+ftp_setting.delimiter[0] = '\r';
+ftp_setting.delimiter[1] = '\n';
+ftp_setting.delimiter_bytes = 2;
+hio_set_unpack(io, &ftp_setting);
+
+// gRPC: 5-byte header, 4-byte big-endian body length at offset 1
+unpack_setting_t grpc_setting = {
+    .mode = UNPACK_BY_LENGTH_FIELD,
+    .package_max_length = DEFAULT_PACKAGE_MAX_LENGTH,
+    .body_offset = 5,
+    .length_field_offset = 1,
+    .length_field_bytes = 4,
+    .length_field_coding = ENCODE_BY_BIG_ENDIAN,
+};
+hio_set_unpack(io, &grpc_setting);
+```
+
+---
+
+## High-level helpers
+
+These wrappers call `hio_get` and configure the handle in one step.
+
+### `hread` / `hwrite` / `hclose`
+
+```c
+hio_t* hread (hloop_t* loop, int fd, void* buf, size_t len, hread_cb read_cb);
+hio_t* hwrite(hloop_t* loop, int fd, const void* buf, size_t len,
+              hwrite_cb write_cb);
+void   hclose(hloop_t* loop, int fd);
+```
+
+### TCP helpers
+
+```c
+// Server side: start accepting on listenfd
+hio_t* haccept(hloop_t* loop, int listenfd, haccept_cb accept_cb);
+
+// Client side: initiate connection on connfd
+hio_t* hconnect(hloop_t* loop, int connfd, hconnect_cb connect_cb);
+
+hio_t* hrecv(hloop_t* loop, int connfd, void* buf, size_t len, hread_cb read_cb);
+hio_t* hsend(hloop_t* loop, int connfd, const void* buf, size_t len,
+             hwrite_cb write_cb);
+```
+
+### UDP helpers
+
+```c
+// NOTE: Call hio_set_peeraddr before these functions.
+hio_t* hrecvfrom(hloop_t* loop, int sockfd, void* buf, size_t len, hread_cb read_cb);
+hio_t* hsendto  (hloop_t* loop, int sockfd, const void* buf, size_t len,
+                 hwrite_cb write_cb);
+```
+
+---
+
+## Top-level socket creation
+
+### `hio_create_socket`
+
+```c
+hio_t* hio_create_socket(hloop_t* loop, const char* host, int port,
+                          hio_type_e type,
+                          hio_side_e side);
+```
+
+Create a socket, optionally bind and listen, and return the `hio_t`.
+
+<ParamField path="host" type="const char*">
+  IP address or hostname to bind/connect.
+</ParamField>
+<ParamField path="port" type="int">
+  Port number.
+</ParamField>
+<ParamField path="type" type="hio_type_e">
+  `HIO_TYPE_TCP` (default), `HIO_TYPE_SSL`, or `HIO_TYPE_UDP`.
+</ParamField>
+<ParamField path="side" type="hio_side_e">
+  `HIO_SERVER_SIDE` (default) — bind + listen. `HIO_CLIENT_SIDE` — create a client socket.
+</ParamField>
+
+### Convenience server/client creators
+
+```c
+// TCP
+hio_t* hloop_create_tcp_server(hloop_t* loop, const char* host, int port,
+                                haccept_cb accept_cb);
+hio_t* hloop_create_tcp_client(hloop_t* loop, const char* host, int port,
+                                hconnect_cb connect_cb, hclose_cb close_cb);
+
+// SSL/TLS
+hio_t* hloop_create_ssl_server(hloop_t* loop, const char* host, int port,
+                                haccept_cb accept_cb);
+hio_t* hloop_create_ssl_client(hloop_t* loop, const char* host, int port,
+                                hconnect_cb connect_cb, hclose_cb close_cb);
+
+// UDP
+hio_t* hloop_create_udp_server(hloop_t* loop, const char* host, int port);
+hio_t* hloop_create_udp_client(hloop_t* loop, const char* host, int port);
+```
+
+---
+
+## Upstream / proxy
+
+Link two `hio_t` handles so data received on one is forwarded to the other.
+
+```c
+// Link io1 and io2 as upstream pair
+void hio_setup_upstream(hio_t* io1, hio_t* io2);
+
+// Retrieve the upstream peer
+hio_t* hio_get_upstream(hio_t* io);
+
+// Create TCP upstream connection and link it
+// @return upstream_io
+hio_t* hio_setup_tcp_upstream(hio_t* io, const char* host, int port, int ssl);
+
+// Shorthand for SSL upstream
+#define hio_setup_ssl_upstream(io, host, port) \
+    hio_setup_tcp_upstream(io, host, port, 1)
+
+// Create UDP upstream
+hio_t* hio_setup_udp_upstream(hio_t* io, const char* host, int port);
+```
+
+---
+
+## Cross-loop migration
+
+```c
+void hio_detach(hio_t* io);
+void hio_attach(hloop_t* loop, hio_t* io);
+```
+
+Detach an `hio_t` from its current loop and attach it to `loop`. Used in multi-thread patterns where one thread accepts connections and worker threads handle them.
+
+**Example:**
+
+```c
+void new_conn_event(hevent_t* ev) {
+    hloop_t* loop = ev->loop;
+    hio_t* io = (hio_t*)hevent_userdata(ev);
+    hio_attach(loop, io);
+}
+
+void on_accept(hio_t* io) {
+    hio_detach(io);
+
+    hloop_t* worker_loop = get_worker_loop();
+    hevent_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.loop = worker_loop;
+    ev.cb   = new_conn_event;
+    ev.userdata = io;
+    hloop_post_event(worker_loop, &ev);
+}
+```
+
+---
+
+## I/O buffer management
+
+```c
+void             hio_set_readbuf       (hio_t* io, void* buf, size_t len);
+hio_readbuf_t*   hio_get_readbuf       (hio_t* io);
+void             hio_set_max_read_bufsize (hio_t* io, uint32_t size);
+void             hio_set_max_write_bufsize(hio_t* io, uint32_t size);
+
+uint64_t hio_last_read_time (hio_t* io);  // ms since epoch
+uint64_t hio_last_write_time(hio_t* io);  // ms since epoch
+```
+
+---
+
+## C++ API — `hv::Channel`
+
+`Channel` wraps an `hio_t` and exposes a C++ callback interface. It is the base class for `SocketChannel` and connection classes used by `TcpServer`/`TcpClient`.
+
+```cpp
+#include "Channel.h"
+namespace hv { class Channel; class SocketChannel; }
+```
+
+### Constructor
+
+```cpp
+Channel(hio_t* io = NULL);
+```
+
+<ParamField path="io" type="hio_t*">
+  The handle to wrap. Installs default `on_read`, `on_write`, and `on_close` handlers unless already set.
+</ParamField>
+
+---
+
+### Public callbacks
+
+```cpp
+std::function<void(Buffer*)> onread;   // data received
+std::function<void(Buffer*)> onwrite;  // write buffer drained
+std::function<void()>        onclose;  // connection closed
+```
+
+Set these before calling `startRead` or writing data.
+
+---
+
+### `io` / `fd` / `id`
+
+```cpp
+hio_t*   io();       // underlying hio_t
+int      fd();       // file descriptor
+uint32_t id();       // unique handle ID
+int      error();    // last error code
+```
+
+---
+
+### State predicates
+
+```cpp
+bool isOpened();
+bool isClosed();
+```
+
+---
+
+### Reading
+
+```cpp
+int startRead();            // hio_read_start
+int stopRead();             // hio_read_stop
+int readOnce();             // hio_read_once
+int readString();           // read until '\0'
+int readLine();             // read until '\n'
+int readBytes(int len);     // read exactly len bytes
+```
+
+---
+
+### Writing
+
+```cpp
+int write(const void* data, int size);   // thread-safe
+int write(Buffer* buf);
+int write(const std::string& str);
+```
+
+---
+
+### Write buffer state
+
+```cpp
+size_t writeBufsize();
+bool   isWriteComplete();   // writeBufsize() == 0
+```
+
+---
+
+### `close`
+
+```cpp
+int close(bool async = false);
+```
+
+<ParamField path="async" type="bool">
+  When `true`, posts a close event to the loop thread (`hio_close_async`). When `false` (default), closes synchronously.
+</ParamField>
+
+---
+
+### Context
+
+```cpp
+void* context();
+void  setContext(void* ctx);
+
+template<class T> T* newContext();
+template<class T> T* getContext();
+template<class T> void deleteContext();
+
+std::shared_ptr<void> contextPtr();
+void setContextPtr(const std::shared_ptr<void>& ctx);
+template<class T> std::shared_ptr<T> newContextPtr();
+template<class T> std::shared_ptr<T> getContextPtr();
+```
+
+---
+
+### Buffer sizing
+
+```cpp
+void setReadBuf       (void* buf, size_t len);
+void setMaxReadBufsize (uint32_t size);
+void setMaxWriteBufsize(uint32_t size);
+```
+
+---
+
+## C++ API — `hv::SocketChannel`
+
+Extends `Channel` with connection management, SSL, timeouts, heartbeats, and unpack.
+
+```cpp
+class SocketChannel : public Channel {
+public:
+    std::function<void()> onconnect;  // fired after successful connect (TcpClient)
+    std::function<void()> heartbeat;  // called by heartbeat timer
+
+    SocketChannel(hio_t* io);
+};
+```
+
+### SSL
+
+```cpp
+int  enableSSL();
+bool isSSL();
+int  setSSL   (hssl_t ssl);
+int  setSslCtx(hssl_ctx_t ssl_ctx);
+int  newSslCtx(hssl_ctx_opt_t* opt);
+int  setHostname(const std::string& hostname); // SNI
+```
+
+### Timeouts
+
+```cpp
+void setConnectTimeout  (int timeout_ms);
+void setCloseTimeout    (int timeout_ms);
+void setReadTimeout     (int timeout_ms);
+void setWriteTimeout    (int timeout_ms);
+void setKeepaliveTimeout(int timeout_ms);
+```
+
+### Heartbeat
+
+```cpp
+void setHeartbeat(int interval_ms, std::function<void()> fn);
+```
+
+### Unpack
+
+```cpp
+void setUnpack(unpack_setting_t* setting);
+```
+
+### Connection management
+
+```cpp
+int  startConnect(int port, const char* host = "127.0.0.1");
+int  startConnect(struct sockaddr* peeraddr);
+bool isConnected();
+```
+
+### Addresses
+
+```cpp
+std::string localaddr();  // "ip:port" string
+std::string peeraddr();   // "ip:port" string
+```
+
+---
+
+## Complete example
+
+<CodeGroup>
+```c C — TCP echo server
+#include "hloop.h"
+#include <stdio.h>
+
+static void on_read(hio_t* io, void* buf, int len) {
+    hio_write(io, buf, len); // echo
+}
+
+static void on_accept(hio_t* io) {
+    printf("accept fd=%d\n", hio_fd(io));
+    hio_setcb_read(io, on_read);
+    hio_read(io);
+}
+
+int main(void) {
+    hloop_t* loop = hloop_new(HLOOP_FLAG_AUTO_FREE);
+    hloop_create_tcp_server(loop, "0.0.0.0", 9000, on_accept);
+    hloop_run(loop);
+    return 0;
+}
+```
+
+```cpp C++ — TCP echo server
+#include "TcpServer.h"
+#include <iostream>
+
+int main() {
+    hv::TcpServer srv;
+    srv.onConnection = [](const hv::SocketChannelPtr& ch) {
+        std::cout << (ch->isConnected() ? "connect" : "disconnect")
+                  << " fd=" << ch->fd() << "\n";
+    };
+    srv.onMessage = [](const hv::SocketChannelPtr& ch, hv::Buffer* buf) {
+        ch->write(buf);   // echo
+    };
+    srv.listen(9000);
+    srv.start();
+    // block main thread
+    while (true) hv_sleep(1);
+}
+```
+</CodeGroup>

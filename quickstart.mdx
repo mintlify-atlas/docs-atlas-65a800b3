@@ -1,80 +1,368 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: 'Quickstart'
+description: 'Write and run your first TCP echo server and HTTP server with libhv in minutes, using either the C event-loop API or the C++ evpp wrappers.'
 ---
 
-## Get started in three steps
+libhv offers two programming surfaces that fit different use cases:
 
-Get your documentation site running locally and make your first customization.
+- **C API (`hloop` / `hio`)** — direct access to the event loop. Best for pure-C projects or when you need fine-grained control over I/O handling.
+- **C++ API (`evpp`)** — high-level wrappers using `std::function` callbacks and RAII. Best for rapid development and multi-threaded servers.
 
-### Step 1: Set up your local environment
+Both APIs compile to the same underlying engine. Pick the one that matches your project and mix them freely.
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+---
 
-### Step 2: Deploy your changes
+## TCP echo server
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+The simplest useful server: accept connections, read data, write it back.
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+<Tabs>
+  <Tab title="C API">
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+This example uses `hloop_create_tcp_server` — a single call that creates the listen socket, registers it with the event loop, and fires `on_accept` for every new connection.
 
-### Step 3: Go live
+Source: [`examples/tcp_echo_server.c`](https://github.com/ithewei/libhv/blob/master/examples/tcp_echo_server.c)
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+```c
+#include "hloop.h"
+#include "hsocket.h"
+#include "hssl.h"
+
+// hloop_create_tcp_server -> on_accept -> hio_read -> on_recv -> hio_write
+
+static void on_close(hio_t* io) {
+    printf("on_close fd=%d error=%d\n", hio_fd(io), hio_error(io));
+}
+
+static void on_recv(hio_t* io, void* buf, int readbytes) {
+    printf("on_recv fd=%d readbytes=%d\n", hio_fd(io), readbytes);
+    char localaddrstr[SOCKADDR_STRLEN] = {0};
+    char peeraddrstr[SOCKADDR_STRLEN] = {0};
+    printf("[%s] <=> [%s]\n",
+            SOCKADDR_STR(hio_localaddr(io), localaddrstr),
+            SOCKADDR_STR(hio_peeraddr(io), peeraddrstr));
+    printf("< %.*s", readbytes, (char*)buf);
+    // echo
+    printf("> %.*s", readbytes, (char*)buf);
+    hio_write(io, buf, readbytes);
+}
+
+static void on_accept(hio_t* io) {
+    printf("on_accept connfd=%d\n", hio_fd(io));
+    char localaddrstr[SOCKADDR_STRLEN] = {0};
+    char peeraddrstr[SOCKADDR_STRLEN] = {0};
+    printf("accept connfd=%d [%s] <= [%s]\n", hio_fd(io),
+            SOCKADDR_STR(hio_localaddr(io), localaddrstr),
+            SOCKADDR_STR(hio_peeraddr(io), peeraddrstr));
+
+    hio_setcb_close(io, on_close);
+    hio_setcb_read(io, on_recv);
+    hio_read_start(io);
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        printf("Usage: %s port\n", argv[0]);
+        return -10;
+    }
+    const char* host = "0.0.0.0";
+    int port = atoi(argv[1]);
+
+    hloop_t* loop = hloop_new(0);
+    hio_t* listenio = hloop_create_tcp_server(loop, host, port, on_accept);
+    if (listenio == NULL) {
+        return -20;
+    }
+    printf("listenfd=%d\n", hio_fd(listenio));
+    hloop_run(loop);
+    hloop_free(&loop);
+    return 0;
+}
+```
+
+The flow is: `hloop_new` → `hloop_create_tcp_server` → `hloop_run` (blocks). When a client connects, `on_accept` fires. `hio_read_start` begins watching the connection for incoming data, which triggers `on_recv`. `hio_write` sends the data back.
+
+  </Tab>
+  <Tab title="C++ API (evpp)">
+
+The `TcpServer` class manages the event loop, thread pool, and channel lifecycle. You only supply callbacks.
+
+Source: [`evpp/TcpServer_test.cpp`](https://github.com/ithewei/libhv/blob/master/evpp/TcpServer_test.cpp)
+
+```cpp
+#include <iostream>
+#include "TcpServer.h"
+
+using namespace hv;
+
+int main(int argc, char* argv[]) {
+    if (argc < 2) {
+        printf("Usage: %s port\n", argv[0]);
+        return -10;
+    }
+    int port = atoi(argv[1]);
+
+    hlog_set_level(LOG_LEVEL_DEBUG);
+
+    TcpServer srv;
+    int listenfd = srv.createsocket(port);
+    if (listenfd < 0) {
+        return -20;
+    }
+    printf("server listen on port %d, listenfd=%d ...\n", port, listenfd);
+
+    srv.onConnection = [](const SocketChannelPtr& channel) {
+        std::string peeraddr = channel->peeraddr();
+        if (channel->isConnected()) {
+            printf("%s connected! connfd=%d id=%d tid=%ld\n",
+                   peeraddr.c_str(), channel->fd(), channel->id(),
+                   currentThreadEventLoop->tid());
+        } else {
+            printf("%s disconnected! connfd=%d id=%d tid=%ld\n",
+                   peeraddr.c_str(), channel->fd(), channel->id(),
+                   currentThreadEventLoop->tid());
+        }
+    };
+
+    srv.onMessage = [](const SocketChannelPtr& channel, Buffer* buf) {
+        // echo
+        printf("< %.*s\n", (int)buf->size(), (char*)buf->data());
+        channel->write(buf);
+    };
+
+    srv.setThreadNum(4);
+    srv.setLoadBalance(LB_LeastConnections);
+    srv.start();
+
+    // type "stop" to exit, or any other string to broadcast to all clients
+    std::string str;
+    while (std::getline(std::cin, str)) {
+        if (str == "stop") {
+            srv.stop();
+            break;
+        } else {
+            srv.broadcast(str.data(), str.size());
+        }
+    }
+
+    return 0;
+}
+```
+
+`setThreadNum(4)` distributes accepted connections across four worker `EventLoop` threads. `setLoadBalance(LB_LeastConnections)` assigns each new connection to the least-loaded thread.
+
+  </Tab>
+</Tabs>
+
+---
+
+## Build and run the TCP echo server
+
+<Steps>
+  <Step title="Clone and build">
+    ```bash
+    git clone https://github.com/ithewei/libhv.git
+    cd libhv
+    ./configure
+    make examples
+    ```
+  </Step>
+  <Step title="Run the server">
+    <Tabs>
+      <Tab title="C version">
+        ```bash
+        bin/tcp_echo_server 1234
+        ```
+      </Tab>
+      <Tab title="C++ version">
+        ```bash
+        bin/TcpServer_test 1234
+        ```
+      </Tab>
+    </Tabs>
+  </Step>
+  <Step title="Connect a client">
+    In a second terminal, use `nc`, `telnet`, or the bundled `bin/nc`:
+    ```bash
+    bin/nc 127.0.0.1 1234
+    # type anything and press Enter — it echoes back
+    ```
+  </Step>
+</Steps>
+
+---
+
+## HTTP server
+
+libhv's HTTP server uses a gin-style router. You register handlers for specific methods and paths. Handlers can return a value directly (sync) or write to an `HttpResponseWriter` (async).
+
+Source: [`examples/http_server_test.cpp`](https://github.com/ithewei/libhv/blob/master/examples/http_server_test.cpp)
+
+```cpp
+#include "HttpServer.h"
+#include "hthread.h"    // hv_gettid
+#include "hasync.h"     // hv::async
+
+using namespace hv;
+
+int main(int argc, char** argv) {
+    int port = (argc > 1) ? atoi(argv[1]) : 8080;
+
+    HttpService router;
+
+    /* Static file service */
+    router.Static("/", "./html");
+
+    /* Reverse proxy */
+    router.Proxy("/httpbin/", "http://httpbin.org/");
+
+    /* Simple GET handler — returns a plain string */
+    router.GET("/ping", [](HttpRequest* req, HttpResponse* resp) {
+        return resp->String("pong");
+    });
+
+    /* GET with query params and JSON response — uses HttpContext */
+    router.GET("/get", [](const HttpContextPtr& ctx) {
+        hv::Json resp;
+        resp["origin"]  = ctx->ip();
+        resp["url"]     = ctx->url();
+        resp["args"]    = ctx->params();
+        resp["headers"] = ctx->headers();
+        return ctx->send(resp.dump(2));
+    });
+
+    /* POST echo — reflect body with original Content-Type */
+    router.POST("/echo", [](const HttpContextPtr& ctx) {
+        return ctx->send(ctx->body(), ctx->type());
+    });
+
+    /* RESTful path parameter */
+    router.GET("/user/{id}", [](const HttpContextPtr& ctx) {
+        hv::Json resp;
+        resp["id"] = ctx->param("id");
+        return ctx->send(resp.dump(2));
+    });
+
+    /* Async handler — writes response headers and body independently */
+    router.GET("/async", [](const HttpRequestPtr& req,
+                             const HttpResponseWriterPtr& writer) {
+        writer->Begin();
+        writer->WriteHeader("X-Response-tid", hv_gettid());
+        writer->WriteHeader("Content-Type", "text/plain");
+        writer->WriteBody("This is an async response.\n");
+        writer->End();
+    });
+
+    /* Middleware — runs for every request */
+    router.AllowCORS();
+    router.Use([](HttpRequest* req, HttpResponse* resp) {
+        resp->SetHeader("X-Request-tid", hv::to_string(hv_gettid()));
+        return HTTP_STATUS_NEXT;
+    });
+
+    HttpServer server;
+    server.service = &router;
+    server.port = port;
+    server.start();
+
+    while (getchar() != '\n');
+    hv::async::cleanup();
+    return 0;
+}
+```
+
+<Note>
+`HttpContextPtr` is a convenience wrapper combining the request and response. Use it when you need to read request data and send the response from the same handler. The raw `HttpRequest*` / `HttpResponse*` signature is available when you only need one or the other.
+</Note>
+
+---
+
+## HTTP client
+
+libhv provides a `requests`-style HTTP client that mirrors Python's `requests` library.
+
+Source: [`examples/http_client_test.cpp`](https://github.com/ithewei/libhv/blob/master/examples/http_client_test.cpp)
+
+```cpp
+#include "requests.h"
+
+int main() {
+    // Simple GET
+    auto resp = requests::get("http://www.example.com");
+    if (resp == NULL) {
+        printf("request failed!\n");
+    } else {
+        printf("%s\n", resp->body.c_str());
+    }
+
+    // POST with a plain-text body
+    resp = requests::post("127.0.0.1:8080/echo", "hello,world!");
+    if (resp == NULL) {
+        printf("request failed!\n");
+    } else {
+        printf("%s\n", resp->body.c_str());
+    }
+
+    return 0;
+}
+```
+
+---
+
+## Build and run the HTTP server
+
+<Steps>
+  <Step title="Build the HTTP server example">
+    ```bash
+    make http_server_test
+    ```
+  </Step>
+  <Step title="Run">
+    ```bash
+    bin/http_server_test 8080
+    ```
+  </Step>
+  <Step title="Test with curl">
+    ```bash
+    # Ping endpoint
+    curl -v http://127.0.0.1:8080/ping
+
+    # JSON response with request metadata
+    curl -v "http://127.0.0.1:8080/get?env=1"
+
+    # POST echo
+    curl -v http://127.0.0.1:8080/echo -d "hello,world!"
+
+    # RESTful path parameter
+    curl -v http://127.0.0.1:8080/user/123
+    ```
+  </Step>
+  <Step title="Stop the server">
+    Press **Enter** in the server terminal. The `while (getchar() != '\n')` loop exits and the server shuts down cleanly.
+  </Step>
+</Steps>
+
+---
+
+## Try the interactive demo
+
+The repository ships a script that builds `httpd` and `curl`, starts the server, and walks through every endpoint interactively:
+
+```bash
+cd libhv
+./getting_started.sh
+```
+
+Press any key between steps to advance. This is the fastest way to see every feature in action.
+
+<Tip>
+The `getting_started.sh` script exercises static file serving, directory indexing, form POST, JSON POST, multipart upload, RESTful DELETE, and more — all using the bundled `bin/curl` and `bin/httpd` binaries.
+</Tip>
+
+---
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
-<CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
-</CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>
+- **Guides** — deep dives into TCP unpacking modes, SSL/TLS setup, WebSocket, MQTT, and multi-process servers.
+- **Examples directory** — [`examples/`](https://github.com/ithewei/libhv/tree/master/examples) contains standalone programs for UDP, proxy servers, SOCKS5, JSON-RPC, and simulated CLI tools (`nc`, `curl`, `wget`, `wrk`).
+- **evpp examples** — [`evpp/`](https://github.com/ithewei/libhv/tree/master/evpp) contains C++ tests for `EventLoop`, `EventLoopThread`, `EventLoopThreadPool`, `TcpClient`, `UdpServer`, and `UdpClient`.

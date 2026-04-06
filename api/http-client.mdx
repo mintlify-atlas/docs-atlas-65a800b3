@@ -1,0 +1,536 @@
+---
+title: "HTTP Client"
+description: "API reference for libhv HTTP client — requests, axios, HttpClient class, async client, file upload/download."
+---
+
+## Overview
+
+libhv provides three layers for making HTTP requests:
+
+- **`requests` namespace** — Python-inspired, one-liner calls.
+- **`axios` namespace** — JavaScript-inspired, JSON-config-driven calls.
+- **`hv::HttpClient` class** — Stateful C++ client with persistent connections.
+- **C API** — Low-level `http_client_*` functions.
+
+<CodeGroup>
+
+```cpp requests
+#include "requests.h"
+
+auto resp = requests::get("http://example.com/api");
+if (resp) {
+    printf("%d %s\n", resp->status_code, resp->status_message());
+    printf("%s\n", resp->body.c_str());
+}
+```
+
+```cpp axios
+#include "axios.h"
+
+auto resp = axios::post("http://example.com/api",
+    R"({"method":"POST","body":{"key":"value"}})");
+```
+
+```cpp HttpClient
+#include "HttpClient.h"
+using namespace hv;
+
+HttpClient cli;
+HttpRequest req;
+req.method = HTTP_GET;
+req.url = "http://example.com/api";
+HttpResponse resp;
+int ret = cli.send(&req, &resp);
+```
+
+</CodeGroup>
+
+---
+
+## `requests` namespace
+
+**Header:** `http/client/requests.h`
+
+All functions return `HttpResponsePtr` (a `shared_ptr<HttpResponse>`). A `NULL` return value means the request failed.
+
+### `requests::get`
+
+```cpp
+Response get(const char* url,
+             const http_headers& headers = DefaultHeaders)
+```
+
+Sends an HTTP GET request.
+
+### `requests::post`
+
+```cpp
+Response post(const char* url,
+              const http_body& body = NoBody,
+              const http_headers& headers = DefaultHeaders)
+```
+
+### `requests::put`
+
+```cpp
+Response put(const char* url,
+             const http_body& body = NoBody,
+             const http_headers& headers = DefaultHeaders)
+```
+
+### `requests::patch`
+
+```cpp
+Response patch(const char* url,
+               const http_body& body = NoBody,
+               const http_headers& headers = DefaultHeaders)
+```
+
+### `requests::Delete`
+
+```cpp
+Response Delete(const char* url,
+                const http_headers& headers = DefaultHeaders)
+```
+
+Note the capital `D` — `delete` is a C++ keyword.
+
+### `requests::head`
+
+```cpp
+Response head(const char* url,
+              const http_headers& headers = DefaultHeaders)
+```
+
+### `requests::request` (from `HttpRequestPtr`)
+
+```cpp
+Response request(Request req)
+```
+
+Sends a pre-built `HttpRequestPtr`. Useful for setting advanced options before sending.
+
+### `requests::request` (method + URL)
+
+```cpp
+Response request(http_method method,
+                 const char* url,
+                 const http_body& body = NoBody,
+                 const http_headers& headers = DefaultHeaders)
+```
+
+### `requests::async`
+
+```cpp
+int async(Request req, ResponseCallback resp_cb)
+```
+
+Sends the request asynchronously. `resp_cb` is called on completion with the response (or `NULL` on failure). Internally starts an `EventLoopThread` on first use.
+
+<ParamField path="req" type="HttpRequestPtr">
+  Pre-built request object.
+</ParamField>
+
+<ParamField path="resp_cb" type="std::function<void(const HttpResponsePtr&)>">
+  Callback invoked with the response, or `NULL` on failure.
+</ParamField>
+
+### File upload helpers
+
+```cpp
+// Upload a file as the entire request body
+Response uploadFile(const char* url,
+                    const char* filepath,
+                    http_method method = HTTP_POST,
+                    const http_headers& headers = DefaultHeaders)
+
+// Upload a file as multipart/form-data
+Response uploadFormFile(const char* url,
+                        const char* name,
+                        const char* filepath,
+                        std::map<std::string, std::string>& params = hv::empty_map,
+                        http_method method = HTTP_POST,
+                        const http_headers& headers = DefaultHeaders)
+
+// Upload a large file using streaming (avoids loading the entire file into RAM)
+Response uploadLargeFile(const char* url,
+                         const char* filepath,
+                         upload_progress_cb progress_cb = NULL,
+                         http_method method = HTTP_POST,
+                         const http_headers& headers = DefaultHeaders)
+
+// Upload a large file as multipart/form-data using streaming
+Response uploadLargeFormFile(const char* url,
+                             const char* name,
+                             const char* filepath,
+                             const char* upload_filename,      // NULL = use basename
+                             std::map<std::string, std::string>& params = hv::empty_map,
+                             upload_progress_cb progress_cb = NULL,
+                             http_method method = HTTP_POST,
+                             const http_headers& headers = DefaultHeaders)
+```
+
+Progress callback types:
+```cpp
+typedef std::function<void(size_t sent_bytes, size_t total_bytes)>     upload_progress_cb;
+typedef std::function<void(size_t received_bytes, size_t total_bytes)> download_progress_cb;
+```
+
+### `requests::downloadFile`
+
+```cpp
+size_t downloadFile(const char* url,
+                    const char* filepath,
+                    download_progress_cb progress_cb = NULL)
+```
+
+Downloads a URL to `filepath`. Downloads to `filepath.download` first, then renames on success. Returns the number of bytes written, or `0` on failure.
+
+**Example:**
+```cpp
+size_t n = requests::downloadFile(
+    "http://example.com/file.zip",
+    "/tmp/file.zip",
+    [](size_t recv, size_t total) {
+        printf("%.1f%%\n", 100.0 * recv / total);
+    });
+```
+
+---
+
+## `axios` namespace
+
+**Header:** `http/client/axios.h`
+
+Inspired by JavaScript's `axios`. Requests are described as JSON objects or `nlohmann::json` values.
+
+### Request JSON format
+
+```json
+{
+    "method":  "POST",
+    "url":     "http://example.com/api",
+    "timeout": 10,
+    "params":  { "page": "1" },
+    "headers": { "Content-Type": "application/json" },
+    "body":    { "key": "value" }
+}
+```
+
+Fields `body` and `data` are interchangeable. If `body` is a JSON object or array, it is serialized; if it is a string, it is used as-is.
+
+### `axios::axios` (sync)
+
+```cpp
+// From JSON object
+Response axios(const json& jreq,
+               http_method method = HTTP_GET,
+               const char* url = nullptr)
+
+// From JSON string
+Response axios(const char* req_str,
+               http_method method = HTTP_GET,
+               const char* url = nullptr)
+```
+
+### `axios::axios` (async)
+
+```cpp
+int axios(const json& jreq, ResponseCallback resp_cb)
+int axios(const char* req_str, ResponseCallback resp_cb)
+```
+
+### Convenience methods
+
+Each method has two overloads: one accepting a `const json&` and one accepting a `const char*` JSON string.
+
+```cpp
+Response head  (const char* url, const json& jreq)
+Response head  (const char* url, const char* req_str = nullptr)
+Response get   (const char* url, const json& jreq)
+Response get   (const char* url, const char* req_str = nullptr)
+Response post  (const char* url, const json& jreq)
+Response post  (const char* url, const char* req_str = nullptr)
+Response put   (const char* url, const json& jreq)
+Response put   (const char* url, const char* req_str = nullptr)
+Response patch (const char* url, const json& jreq)
+Response patch (const char* url, const char* req_str = nullptr)
+Response Delete(const char* url, const json& jreq)
+Response Delete(const char* url, const char* req_str = nullptr)
+```
+
+**Example:**
+```cpp
+#include "axios.h"
+
+// Sync POST with JSON body
+auto resp = axios::post("http://127.0.0.1:8080/api",
+    R"({"body":{"username":"admin","password":"secret"}})");
+
+// Async GET
+axios::axios(R"({"url":"http://example.com/data"})", [](const HttpResponsePtr& resp) {
+    if (resp) printf("%s\n", resp->body.c_str());
+});
+```
+
+---
+
+## `hv::HttpClient` class
+
+A stateful HTTP client that manages a persistent connection to a single host.
+
+**Header:** `http/client/HttpClient.h`
+
+```cpp
+class HttpClient {
+public:
+    HttpClient(const char* host = NULL,
+               int port = DEFAULT_HTTP_PORT,
+               int https = 0);
+    ...
+};
+```
+
+### Constructor
+
+<ParamField path="host" type="const char*" default="NULL">
+  Target hostname or IP. Can also be set via the `url` field of `HttpRequest`.
+</ParamField>
+
+<ParamField path="port" type="int" default="80">
+  Target port.
+</ParamField>
+
+<ParamField path="https" type="int" default="0">
+  Set to `1` to enable TLS.
+</ParamField>
+
+### Timeout
+
+```cpp
+int setTimeout(int timeout)   // timeout in seconds
+```
+
+### SSL/TLS
+
+```cpp
+int setSslCtx(hssl_ctx_t ssl_ctx)
+int newSslCtx(hssl_ctx_opt_t* opt)
+```
+
+### Headers
+
+```cpp
+int clearHeaders()
+int setHeader(const char* key, const char* value)
+int delHeader(const char* key)
+const char* getHeader(const char* key)
+```
+
+Persistent headers sent with every request made by this client instance.
+
+### Proxy
+
+```cpp
+int setHttpProxy (const char* host, int port)   // HTTP CONNECT proxy
+int setHttpsProxy(const char* host, int port)   // HTTPS proxy
+int addNoProxy   (const char* host)             // bypass proxy for host
+```
+
+### Sending requests
+
+```cpp
+// Synchronous — blocks until response is received
+int send(HttpRequest* req, HttpResponse* resp)
+
+// Asynchronous — spawns an EventLoopThread internally on first call
+int sendAsync(HttpRequestPtr req, HttpResponseCallback resp_cb = NULL)
+```
+
+**Returns** `0` on success, a negative error code on failure. Use `http_client_strerror()` to convert the error code to a string.
+
+### Low-level API
+
+For streaming or chunked upload scenarios where the body is produced incrementally:
+
+```cpp
+// Establish a TCP/TLS connection; returns connfd >= 0 on success
+int connect(const char* host,
+            int port    = DEFAULT_HTTP_PORT,
+            int https   = 0,
+            int timeout = DEFAULT_HTTP_CONNECT_TIMEOUT)
+
+// Send just the request line and headers
+int sendHeader(HttpRequest* req)
+
+// Send raw body data
+int sendData(const char* data, int size)
+
+// Receive raw data
+int recvData(char* data, int size)
+
+// Receive and parse the full response
+int recvResponse(HttpResponse* resp)
+
+int close()
+```
+
+---
+
+## C API
+
+**Header:** `http/client/HttpClient.h`
+
+### Lifecycle
+
+```c
+http_client_t* http_client_new(const char* host, int port, int https)
+int            http_client_del(http_client_t* cli)
+const char*    http_client_strerror(int errcode)
+```
+
+### Configuration
+
+```c
+int http_client_set_timeout(http_client_t* cli, int timeout)       // seconds
+
+// SSL/TLS
+int http_client_set_ssl_ctx(http_client_t* cli, hssl_ctx_t ssl_ctx)
+int http_client_new_ssl_ctx(http_client_t* cli, hssl_ctx_opt_t* opt)
+
+// Headers applied to every request
+int         http_client_clear_headers(http_client_t* cli)
+int         http_client_set_header(http_client_t* cli, const char* key, const char* value)
+int         http_client_del_header(http_client_t* cli, const char* key)
+const char* http_client_get_header(http_client_t* cli, const char* key)
+
+// Proxy
+int http_client_set_http_proxy (http_client_t* cli, const char* host, int port)
+int http_client_set_https_proxy(http_client_t* cli, const char* host, int port)
+int http_client_add_no_proxy   (http_client_t* cli, const char* host)
+```
+
+### Sending
+
+```c
+// Synchronous (blocks)
+int http_client_send(http_client_t* cli, HttpRequest* req, HttpResponse* resp)
+
+// Top-level synchronous (creates a temporary client internally)
+int http_client_send(HttpRequest* req, HttpResponse* resp)
+
+// Asynchronous
+int http_client_send_async(http_client_t* cli, HttpRequestPtr req,
+                           HttpResponseCallback resp_cb)
+
+// Top-level asynchronous (uses a shared internal async client)
+int http_client_send_async(HttpRequestPtr req, HttpResponseCallback resp_cb)
+```
+
+### Low-level
+
+```c
+int http_client_connect(http_client_t* cli,
+                        const char* host, int port, int https, int timeout)
+int http_client_send_header(http_client_t* cli, HttpRequest* req)
+int http_client_send_data  (http_client_t* cli, const char* data, int size)
+int http_client_recv_data  (http_client_t* cli, char* data, int size)
+int http_client_recv_response(http_client_t* cli, HttpResponse* resp)
+int http_client_close(http_client_t* cli)
+```
+
+---
+
+## `HttpRequest` members (client-side)
+
+When building a request for the client, set these fields on `HttpRequest`:
+
+| Member | Type | Description |
+|---|---|---|
+| `method` | `http_method` | `HTTP_GET`, `HTTP_POST`, etc. |
+| `url` | `std::string` | Full URL including scheme |
+| `headers` | `http_headers` | Request headers |
+| `body` | `std::string` | Raw body |
+| `json` | `hv::Json` | JSON body (sets Content-Type automatically) |
+| `timeout` | `uint16_t` | Request timeout in seconds (default 60) |
+| `connect_timeout` | `uint16_t` | Connection timeout in seconds (default 10) |
+| `retry_count` | `uint32_t` | Number of retries on failure (async only) |
+| `retry_delay` | `uint32_t` | Delay between retries in ms (async only) |
+
+```cpp
+// Auth helpers
+void SetBasicAuth(const std::string& username, const std::string& password)
+void SetBearerTokenAuth(const std::string& token)
+
+void AllowRedirect(bool on = true)
+void Cancel()       // cancel an in-flight async request
+bool IsCanceled()
+
+// Retry (AsyncHttpClient only)
+void SetRetry(int count = 1, int delay = 1000)  // delay in ms
+
+// Range request
+void SetRange(long from = 0, long to = -1)
+```
+
+## `HttpResponse` members (client-side)
+
+```cpp
+http_status  status_code
+const char*  status_message()   // e.g. "OK"
+http_headers headers
+std::string  body
+hv::Json     json               // populated when Content-Type is application/json
+
+std::string GetHeader(const char* key, const std::string& defvalue = "")
+
+// Byte-range response
+bool GetRange(long& from, long& to, long& total)
+```
+
+---
+
+## `hv::AsyncHttpClient` class
+
+An event-loop-based async client with connection pooling. `http_client_send_async` uses this internally.
+
+**Header:** `http/client/AsyncHttpClient.h`
+
+```cpp
+class AsyncHttpClient {
+public:
+    AsyncHttpClient(EventLoopPtr loop = NULL);
+    ~AsyncHttpClient();
+
+    // Thread-safe
+    int send(const HttpRequestPtr& req, HttpResponseCallback resp_cb);
+    int send(const HttpClientTaskPtr& task);
+};
+```
+
+`AsyncHttpClient` manages a pool of persistent connections keyed by `host:port`. Requests are queued and dispatched on the internal event loop thread.
+
+---
+
+## Type aliases
+
+```cpp
+// requests / axios namespace
+typedef HttpRequestPtr          Request;
+typedef HttpResponsePtr         Response;
+typedef HttpResponseCallback    ResponseCallback;
+
+// Core types (http/HttpMessage.h)
+typedef std::shared_ptr<HttpRequest>  HttpRequestPtr;
+typedef std::shared_ptr<HttpResponse> HttpResponsePtr;
+typedef std::function<void(const HttpResponsePtr&)> HttpResponseCallback;
+
+typedef std::map<std::string, std::string, hv::StringCaseLess> http_headers;
+typedef std::string http_body;
+```
+
+Sentinel values:
+```cpp
+extern http_headers DefaultHeaders;  // pass to skip custom headers
+extern http_body    NoBody;          // pass to indicate no body
+```

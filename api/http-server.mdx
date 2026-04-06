@@ -1,0 +1,658 @@
+---
+title: "HTTP Server"
+description: "API reference for libhv HTTP server — HttpServer, HttpService, request/response types, and context-based handlers."
+---
+
+## Overview
+
+libhv's HTTP server is built around two classes: `HttpServer` (manages sockets, threads, and the event loop) and `HttpService` (registers routes and middleware). Both live in `namespace hv`.
+
+```cpp
+#include "HttpServer.h"
+using namespace hv;
+
+int main() {
+    HttpService router;
+    router.GET("/ping", [](HttpRequest* req, HttpResponse* resp) {
+        resp->body = "pong";
+        return 200;
+    });
+
+    HttpServer server(&router);
+    server.setPort(8080);
+    server.setThreadNum(4);
+    server.run();
+    return 0;
+}
+```
+
+---
+
+## C API
+
+Declared in `http/server/HttpServer.h`.
+
+### `http_server_run`
+
+```c
+int http_server_run(http_server_t* server, int wait);
+```
+
+Starts the HTTP server. When `wait` is `1` (default), the call blocks until the server stops. When `wait` is `0`, the server starts in the background and the call returns immediately.
+
+**Returns** `0` on success, non-zero on error.
+
+### `http_server_stop`
+
+```c
+int http_server_stop(http_server_t* server);
+```
+
+Stops all event loops and joins all worker threads/processes.
+
+---
+
+## `http_server_t` struct
+
+The underlying C struct shared by both the C and C++ APIs.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `host` | `char[64]` | `"0.0.0.0"` | Bind address |
+| `port` | `int` | `0` | HTTP listen port |
+| `https_port` | `int` | `0` | HTTPS listen port |
+| `http_version` | `int` | `1` | HTTP protocol version (1 or 2) |
+| `worker_processes` | `int` | `0` | Number of worker processes |
+| `worker_threads` | `int` | `0` | Number of worker threads |
+| `worker_connections` | `uint32_t` | `1024` | Max connections per worker |
+| `service` | `HttpService*` | `NULL` | HTTP routing service |
+| `ws` | `WebSocketService*` | `NULL` | WebSocket service (optional) |
+| `userdata` | `void*` | `NULL` | User-supplied pointer |
+| `onWorkerStart` | `std::function<void()>` | — | Hook called when a worker starts |
+| `onWorkerStop` | `std::function<void()>` | — | Hook called when a worker stops |
+| `ssl_ctx` | `hssl_ctx_t` | `NULL` | SSL/TLS context |
+
+---
+
+## `hv::HttpServer` class
+
+`HttpServer` extends `http_server_t` and wraps the C API with a convenient C++ interface.
+
+**Header:** `http/server/HttpServer.h`
+
+### Constructor
+
+```cpp
+HttpServer(HttpService* service = NULL)
+```
+
+Creates a server and optionally binds a service. The destructor calls `stop()` automatically.
+
+### `registerHttpService`
+
+```cpp
+void registerHttpService(HttpService* service)
+```
+
+Attaches an `HttpService` instance after construction.
+
+### `setHost`
+
+```cpp
+void setHost(const char* host = "0.0.0.0")
+```
+
+Sets the bind address. Accepts IPv4, IPv6, or hostnames.
+
+<ParamField path="host" type="const char*" default="0.0.0.0">
+  IP address or hostname to bind. Pass `"[::]"` to bind all IPv6 interfaces.
+</ParamField>
+
+### `setPort`
+
+```cpp
+void setPort(int port = 0, int ssl_port = 0)
+```
+
+Sets the HTTP and (optionally) HTTPS listen ports.
+
+<ParamField path="port" type="int" default="0">
+  Plain HTTP port. `0` means no HTTP listener.
+</ParamField>
+
+<ParamField path="ssl_port" type="int" default="0">
+  HTTPS/TLS port. `0` means no HTTPS listener.
+</ParamField>
+
+### `setListenFD`
+
+```cpp
+void setListenFD(int fd = -1, int ssl_fd = -1)
+```
+
+Use pre-created listen file descriptors instead of letting the server open sockets.
+
+### `setThreadNum`
+
+```cpp
+void setThreadNum(int num)
+```
+
+Sets the number of IO worker threads. Each thread runs its own event loop.
+
+### `setProcessNum`
+
+```cpp
+void setProcessNum(int num)
+```
+
+Sets the number of worker processes (Unix only). When `num > 0`, the server forks child processes instead of using threads.
+
+### `setMaxWorkerConnectionNum`
+
+```cpp
+void setMaxWorkerConnectionNum(uint32_t num)
+```
+
+Maximum number of simultaneous connections per worker. Total capacity = workers × num.
+
+### `connectionNum`
+
+```cpp
+size_t connectionNum()
+```
+
+Returns the current total number of active connections across all workers.
+
+### `loop`
+
+```cpp
+std::shared_ptr<hv::EventLoop> loop(int idx = -1)
+```
+
+Returns the event loop for worker `idx`. Pass `-1` to get the loop of the current thread.
+
+### `run`
+
+```cpp
+int run(const char* ip_port = NULL, bool wait = true)
+```
+
+Starts the server. `ip_port` accepts formats like `":8080"`, `"0.0.0.0:8080"`, or `"[::]:8080"`. When `wait` is `true`, blocks the calling thread.
+
+### `start`
+
+```cpp
+int start(const char* ip_port = NULL)
+```
+
+Equivalent to `run(ip_port, false)` — starts in the background.
+
+### `stop`
+
+```cpp
+int stop()
+```
+
+Gracefully stops the server, joins all threads.
+
+### SSL/TLS
+
+```cpp
+int setSslCtx(hssl_ctx_t ssl_ctx)
+int newSslCtx(hssl_ctx_opt_t* opt)
+```
+
+`setSslCtx` installs an existing SSL context. `newSslCtx` creates one from `hssl_ctx_opt_t` options (cert path, key path, CA path, etc.) and frees it on `stop()`.
+
+---
+
+## `hv::HttpService` class
+
+Routes HTTP requests to handler functions.
+
+**Header:** `http/server/HttpService.h`
+
+### Route registration
+
+All route methods accept any of the four handler types (see below).
+
+```cpp
+template<typename Handler>
+void GET(const char* relativePath, Handler handlerFunc)
+
+template<typename Handler>
+void POST(const char* relativePath, Handler handlerFunc)
+
+template<typename Handler>
+void PUT(const char* relativePath, Handler handlerFunc)
+
+template<typename Handler>
+void Delete(const char* relativePath, Handler handlerFunc)  // Note: capital D
+
+template<typename Handler>
+void PATCH(const char* relativePath, Handler handlerFunc)
+
+template<typename Handler>
+void HEAD(const char* relativePath, Handler handlerFunc)
+
+template<typename Handler>
+void Any(const char* relativePath, Handler handlerFunc)
+// Registers HEAD, GET, POST, PUT, DELETE, PATCH all at once
+
+template<typename Handler>
+void Handle(const char* httpMethod, const char* relativePath, Handler handlerFunc)
+// Generic version — httpMethod is a string like "GET"
+```
+
+<ParamField path="relativePath" type="const char*">
+  URL path to match. Supports RESTful path parameters: `/users/:id` populates `req->query_params["id"]`.
+</ParamField>
+
+### Static file serving
+
+```cpp
+void Static(const char* path, const char* dir)
+```
+
+Serves static files from `dir` under the URL prefix `path`.
+
+```cpp
+std::string GetStaticFilepath(const char* path)
+```
+
+Resolves a URL path to a local file path (returns empty string when not found).
+
+### Middleware
+
+```cpp
+template<typename Handler>
+void Use(Handler handlerFunc)
+```
+
+Adds a middleware handler that runs before path handlers. Supports `http_sync_handler` and `http_ctx_handler`.
+
+### CORS
+
+```cpp
+void AllowCORS()
+```
+
+Installs a default CORS middleware that adds standard `Access-Control-*` response headers.
+
+### Proxy
+
+```cpp
+void Proxy(const char* path, const char* url)        // Reverse proxy
+void EnableForwardProxy()                             // Forward proxy
+void AddTrustProxy(const char* host)
+void AddNoProxy(const char* host)
+```
+
+### Paths
+
+```cpp
+hv::StringList Paths()
+```
+
+Returns a list of all registered route paths.
+
+### Key fields
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `base_url` | `std::string` | `""` | Prefix stripped before matching routes |
+| `document_root` | `std::string` | `"/var/www/html"` | Root directory for static files |
+| `home_page` | `std::string` | `"index.html"` | Default file for directory requests |
+| `error_page` | `std::string` | `""` | Custom error page path |
+| `keepalive_timeout` | `int` | `75000` ms | Keep-alive connection timeout |
+| `limit_rate` | `int` | `-1` | Send rate limit in KB/s; `-1` = unlimited |
+| `enable_access_log` | `unsigned` | `1` | Write an access log entry per request |
+
+---
+
+## Handler types
+
+Four handler signatures are supported. The server automatically detects which type is registered via overload resolution.
+
+### `http_sync_handler`
+
+```cpp
+typedef std::function<int(HttpRequest* req, HttpResponse* resp)> http_sync_handler;
+```
+
+Runs **on the IO thread**. Return the HTTP status code. Return `HTTP_STATUS_NEXT` (0) to fall through to the next handler in the chain.
+
+```cpp
+router.GET("/hello", [](HttpRequest* req, HttpResponse* resp) {
+    resp->String("Hello, world!");
+    return 200;
+});
+```
+
+### `http_async_handler`
+
+```cpp
+typedef std::function<void(const HttpRequestPtr& req, const HttpResponseWriterPtr& writer)>
+    http_async_handler;
+```
+
+Runs **in the `hv::async` thread pool**, freeing the IO thread. Use `HttpResponseWriterPtr` to stream the response.
+
+```cpp
+router.POST("/slow", [](const HttpRequestPtr& req, const HttpResponseWriterPtr& writer) {
+    // long-running work here
+    writer->Begin();
+    writer->WriteStatus(HTTP_STATUS_OK);
+    writer->WriteHeader("Content-Type", "text/plain");
+    writer->End("done");
+});
+```
+
+### `http_ctx_handler`
+
+```cpp
+typedef std::function<int(const HttpContextPtr& ctx)> http_ctx_handler;
+```
+
+Runs **on the IO thread**. Provides a single `HttpContextPtr` that wraps request, response, and writer. Return the HTTP status code.
+
+```cpp
+router.GET("/info", [](const HttpContextPtr& ctx) {
+    return ctx->send("{\"ip\":\"" + ctx->ip() + "\"}", APPLICATION_JSON);
+});
+```
+
+### `http_state_handler`
+
+```cpp
+typedef std::function<int(const HttpContextPtr& ctx,
+                           http_parser_state state,
+                           const char* data,
+                           size_t size)> http_state_handler;
+```
+
+Runs **on the IO thread** and is called at each parser state transition, enabling incremental/streaming request processing.
+
+---
+
+## `HttpRequest` class
+
+**Header:** `http/HttpMessage.h`
+
+```cpp
+class HttpRequest : public HttpMessage { ... };
+typedef std::shared_ptr<HttpRequest> HttpRequestPtr;
+```
+
+### Key members
+
+| Member | Type | Description |
+|---|---|---|
+| `method` | `http_method` | e.g. `HTTP_GET`, `HTTP_POST` |
+| `url` | `std::string` | Full URL string |
+| `scheme` | `std::string` | `"http"` or `"https"` |
+| `host` | `std::string` | Hostname from URL |
+| `port` | `int` | Port from URL |
+| `path` | `std::string` | Full path including query and fragment |
+| `query_params` | `hv::QueryParams` | Parsed `?key=value` pairs |
+| `headers` | `http_headers` | Case-insensitive header map |
+| `body` | `std::string` | Raw request body |
+| `json` | `hv::Json` | Parsed body (when Content-Type is `application/json`) |
+| `form` | `hv::MultiPart` | Parsed form data (when Content-Type is `multipart/form-data`) |
+| `client_addr` | `hv::NetAddr` | Remote IP and port (`client_addr.ip`, `client_addr.port`) |
+| `timeout` | `uint16_t` | Request timeout in seconds |
+
+### Key methods
+
+```cpp
+// URL
+bool IsHttps()
+std::string Path()       // /path only (no query string)
+std::string FullPath()   // /path?query#fragment
+
+// Headers
+void SetHeader(const char* key, const std::string& value)
+std::string GetHeader(const char* key, const std::string& defvalue = "")
+
+// Query params
+std::string GetParam(const char* key, const std::string& defvalue = "")
+
+// Body content
+const hv::Json&      GetJson()
+const hv::MultiPart& GetForm()
+std::string          GetFormData(const char* name, const std::string& defvalue = "")
+const hv::KeyValue&  GetUrlEncoded()
+std::string          GetUrlEncoded(const char* key, const std::string& defvalue = "")
+
+// Auth helpers
+void SetBasicAuth(const std::string& username, const std::string& password)
+void SetBearerTokenAuth(const std::string& token)
+
+// Range
+void SetRange(long from = 0, long to = -1)
+bool GetRange(long& from, long& to)
+```
+
+---
+
+## `HttpResponse` class
+
+**Header:** `http/HttpMessage.h`
+
+```cpp
+class HttpResponse : public HttpMessage { ... };
+typedef std::shared_ptr<HttpResponse> HttpResponsePtr;
+```
+
+### Key members
+
+| Member | Type | Description |
+|---|---|---|
+| `status_code` | `http_status` | e.g. `HTTP_STATUS_OK` (200) |
+| `headers` | `http_headers` | Response headers |
+| `body` | `std::string` | Response body |
+| `content_type` | `http_content_type` | e.g. `APPLICATION_JSON` |
+| `json` | `hv::Json` | Structured JSON (set Content-Type automatically) |
+
+### Key methods
+
+```cpp
+const char* status_message()   // human-readable status string
+
+// Body helpers (all return 200)
+int String(const std::string& str)          // sets Content-Type: text/plain
+int Data(void* data, int len, bool nocopy)  // sets Content-Type: application/octet-stream
+int File(const char* filepath)              // reads file, sets Content-Type by extension
+int SaveFile(const char* filepath)          // writes body to file
+
+// JSON (Content-Type: application/json)
+template<typename T>
+int Json(const T& t)
+
+// Headers
+void SetHeader(const char* key, const std::string& value)
+std::string GetHeader(const char* key, const std::string& defvalue = "")
+
+// Redirect
+int Redirect(const std::string& location,
+             http_status status = HTTP_STATUS_FOUND)
+
+// Range
+void SetRange(long from, long to, long total)
+```
+
+---
+
+## `HttpContext` class
+
+`HttpContextPtr` is a convenience wrapper that aggregates request, response, and writer into one object. It is the argument to `http_ctx_handler`.
+
+**Header:** `http/server/HttpContext.h`
+
+```cpp
+typedef std::shared_ptr<hv::HttpContext> HttpContextPtr;
+```
+
+### Request accessors
+
+```cpp
+std::string ip()      // client IP
+int         port()    // client port
+http_method method()
+std::string url()
+std::string path()
+std::string fullpath()
+std::string host()
+
+const http_headers&   headers()
+std::string header(const char* key, const std::string& defvalue = "")
+
+const hv::QueryParams& params()
+std::string param(const char* key, const std::string& defvalue = "")
+
+const HttpCookie& cookie(const char* name)
+
+int               length()    // Content-Length
+http_content_type type()      // Content-Type enum
+bool is(http_content_type content_type)
+bool is(const char* content_type)   // e.g. is("application/json")
+
+std::string& body()
+
+// Structured body
+const hv::Json&      json()
+const hv::MultiPart& form()
+std::string form(const char* name, const std::string& defvalue = "")
+const hv::KeyValue& urlencoded()
+std::string urlencoded(const char* key, const std::string& defvalue = "")
+
+// Generic typed getter (bool, int, int64_t, float, double, string)
+template<typename T>
+T get(const char* key, T defvalue = 0)
+```
+
+### Response helpers
+
+```cpp
+void setStatus(http_status status)
+void setContentType(http_content_type type)
+void setContentType(const char* type)
+void setHeader(const char* key, const std::string& value)
+void setCookie(const HttpCookie& cookie)
+void setBody(const std::string& body)
+
+// Set a typed value into the response body structure
+template<typename T>
+void set(const char* key, const T& value)
+
+// Send helpers — these finalize and send the response
+int send()
+int send(const std::string& str, http_content_type type = APPLICATION_JSON)
+int sendString(const std::string& str)
+int sendData(void* data, int len, bool nocopy = true)
+int sendFile(const char* filepath)
+template<typename T>
+int sendJson(const T& t)
+
+int redirect(const std::string& location,
+             http_status status = HTTP_STATUS_FOUND)
+int close()
+```
+
+---
+
+## `HttpResponseWriter` class
+
+Used by `http_async_handler` to stream chunked or incremental responses.
+
+**Header:** `http/server/HttpResponseWriter.h`
+
+```cpp
+typedef std::shared_ptr<hv::HttpResponseWriter> HttpResponseWriterPtr;
+```
+
+### Usage patterns
+
+```
+Begin → End
+Begin → WriteResponse → End
+Begin → WriteStatus → WriteHeader → WriteBody → End
+Begin → EndHeaders("Transfer-Encoding", "chunked") → WriteChunked → ... → End
+Begin → EndHeaders("Content-Type", "text/event-stream") → write → write → ... → close
+```
+
+### Methods
+
+```cpp
+int Begin()
+int WriteStatus(http_status status_code)
+int WriteHeader(const char* key, const char* value)
+int WriteHeader(const char* key, T num)      // numeric overload
+int WriteCookie(const HttpCookie& cookie)
+int EndHeaders(const char* key = NULL, const char* value = NULL)
+
+int WriteChunked(const char* buf, int len = -1)
+int WriteChunked(const std::string& str)
+int EndChunked()      // sends final empty chunk
+
+int WriteBody(const char* buf, int len = -1)
+int WriteBody(const std::string& str)
+
+int WriteResponse(HttpResponse* resp)
+
+int SSEvent(const std::string& data, const char* event = "message")  // Server-Sent Events
+
+int End(const char* buf = NULL, int len = -1)
+int End(const std::string& str)
+```
+
+### Chunked streaming example
+
+```cpp
+router.GET("/stream", [](const HttpRequestPtr& req, const HttpResponseWriterPtr& writer) {
+    writer->Begin();
+    writer->WriteStatus(HTTP_STATUS_OK);
+    writer->EndHeaders("Transfer-Encoding", "chunked");
+    for (int i = 0; i < 5; ++i) {
+        writer->WriteChunked("chunk\n");
+        hv_sleep(1);
+    }
+    writer->End();
+});
+```
+
+---
+
+## HTTP status codes
+
+Selected constants from `http_status` enum (defined in `http/httpdef.h`):
+
+| Constant | Value |
+|---|---|
+| `HTTP_STATUS_OK` | 200 |
+| `HTTP_STATUS_CREATED` | 201 |
+| `HTTP_STATUS_NO_CONTENT` | 204 |
+| `HTTP_STATUS_MOVED_PERMANENTLY` | 301 |
+| `HTTP_STATUS_FOUND` | 302 |
+| `HTTP_STATUS_NOT_MODIFIED` | 304 |
+| `HTTP_STATUS_BAD_REQUEST` | 400 |
+| `HTTP_STATUS_UNAUTHORIZED` | 401 |
+| `HTTP_STATUS_FORBIDDEN` | 403 |
+| `HTTP_STATUS_NOT_FOUND` | 404 |
+| `HTTP_STATUS_METHOD_NOT_ALLOWED` | 405 |
+| `HTTP_STATUS_INTERNAL_SERVER_ERROR` | 500 |
+
+Helper functions:
+```c
+const char* http_status_str(enum http_status status)
+enum http_status http_status_enum(const char* str)
+```
+
+## Special handler return values
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `HTTP_STATUS_NEXT` / `HTTP_STATUS_UNFINISHED` | `0` | Pass to the next handler in the chain |
+| `HTTP_STATUS_CLOSE` | `-100` | Close the connection immediately |
+| any `http_status` value | e.g. `200` | Finalize response with that status code |

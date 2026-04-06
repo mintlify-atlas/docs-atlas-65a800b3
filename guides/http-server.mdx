@@ -1,0 +1,514 @@
+---
+title: 'HTTP server'
+description: 'Build HTTP APIs, serve static files, stream responses, and handle WebSocket connections with libhv.'
+keywords: ['http server', 'routing', 'middleware', 'sse', 'websocket', 'static files', 'reverse proxy']
+---
+
+libhv's HTTP server is built from two cooperating classes:
+
+- **`HttpService`** — the routing table, middleware chain, and static-file configuration.
+- **`HttpServer`** — the listener and worker pool that drives the event loop.
+
+## Minimal example
+
+```cpp
+#include "HttpServer.h"
+using namespace hv;
+
+int main() {
+    HttpService router;
+    router.GET("/ping", [](HttpRequest* req, HttpResponse* resp) {
+        return resp->String("pong");
+    });
+
+    HttpServer server(&router);
+    server.setThreadNum(4);
+    server.run(":8080"); // blocks until Enter is pressed
+    return 0;
+}
+```
+
+```bash
+curl http://127.0.0.1:8080/ping
+# pong
+```
+
+## Routing
+
+Register routes with `GET`, `POST`, `PUT`, `Delete`, `PATCH`, `HEAD`, or `Any`. All methods accept any of the four handler types described in the next section.
+
+```cpp
+router.GET   ("/items",     listItems);
+router.POST  ("/items",     createItem);
+router.PUT   ("/items/{id}", updateItem);
+router.Delete("/items/{id}", deleteItem);
+router.PATCH ("/items/{id}", patchItem);
+
+// Match all HTTP methods
+router.Any("/healthz", [](HttpRequest* req, HttpResponse* resp) {
+    return resp->String("ok");
+});
+```
+
+<Note>
+`DELETE` is a macro on Windows (`<winnt.h>`). libhv uses `Delete` (capital D, lowercase elete) to avoid the collision.
+</Note>
+
+### RESTful path parameters
+
+Embed named segments with `{name}` or `:name` syntax. libhv populates them into `req->query_params` (accessible via `ctx->param("name")`):
+
+```cpp
+// curl http://127.0.0.1:8080/user/42
+router.GET("/user/{id}", [](const HttpContextPtr& ctx) {
+    hv::Json resp;
+    resp["id"] = ctx->param("id");
+    return ctx->send(resp.dump(2));
+});
+
+// curl http://127.0.0.1:8080/group/eng/user/7
+router.GET("/group/:group_name/user/:user_id", [](const HttpContextPtr& ctx) {
+    hv::Json resp;
+    resp["group"] = ctx->param("group_name");
+    resp["user"]  = ctx->param("user_id");
+    return ctx->send(resp.dump(2));
+});
+```
+
+### Using a base URL
+
+Set `service.base_url` to prefix all registered paths:
+
+```cpp
+router.base_url = "/api/v1";
+router.GET("/users", handler); // actually responds at /api/v1/users
+```
+
+## Handler types
+
+libhv supports four handler signatures. Each serves a different concurrency model.
+
+<Tabs>
+
+<Tab title="Sync handler">
+Runs on the I/O thread. Return an HTTP status code; the response is sent automatically.
+
+```cpp
+// http_sync_handler
+router.GET("/ping", [](HttpRequest* req, HttpResponse* resp) {
+    return resp->String("pong");    // returns 200
+});
+
+// Access request data
+router.GET("/get", [](HttpRequest* req, HttpResponse* resp) {
+    hv::Json j;
+    j["url"]     = req->url;
+    j["args"]    = req->query_params;
+    j["headers"] = req->headers;
+    return resp->Json(j);
+});
+```
+
+Return `HTTP_STATUS_NEXT` (`0`) to pass the request to the next handler in the chain, or `HTTP_STATUS_CLOSE` (`-100`) to close the connection immediately without sending a response.
+</Tab>
+
+<Tab title="Context handler">
+Also runs on the I/O thread. Receives an `HttpContextPtr` that bundles the request, response, and writer with convenience accessors.
+
+```cpp
+// http_ctx_handler
+router.POST("/echo", [](const HttpContextPtr& ctx) {
+    // echo body back with the same content-type
+    return ctx->send(ctx->body(), ctx->type());
+});
+
+router.GET("/get", [](const HttpContextPtr& ctx) {
+    hv::Json resp;
+    resp["origin"]  = ctx->ip();
+    resp["url"]     = ctx->url();
+    resp["args"]    = ctx->params();
+    resp["headers"] = ctx->headers();
+    return ctx->send(resp.dump(2));
+});
+```
+</Tab>
+
+<Tab title="Async handler">
+Dispatched to `hv::async` thread pool. The I/O thread is freed immediately; you must call `writer->End()` to send the response, even from a different thread.
+
+```cpp
+// http_async_handler
+#include "hasync.h"
+#include "hthread.h"
+
+router.GET("/async", [](const HttpRequestPtr& req,
+                        const HttpResponseWriterPtr& writer) {
+    writer->Begin();
+    writer->WriteHeader("X-Response-tid", hv_gettid());
+    writer->WriteHeader("Content-Type", "text/plain");
+    writer->WriteBody("This is an async response.\n");
+    writer->End();
+});
+```
+</Tab>
+
+<Tab title="State handler">
+Receives raw parser callbacks as the HTTP message is being parsed. Useful for streaming large request bodies without buffering the whole body in memory.
+
+```cpp
+// http_state_handler
+router.POST("/stream", [](const HttpContextPtr& ctx,
+                          http_parser_state state,
+                          const char* data, size_t size) {
+    if (state == HP_BODY && data && size) {
+        // process chunk
+        fwrite(data, 1, size, stdout);
+    }
+    return HTTP_STATUS_NEXT;
+});
+```
+</Tab>
+
+</Tabs>
+
+## Request object
+
+`HttpRequest` (accessible as `req` or via `ctx->request`) exposes:
+
+| Member / method | Description |
+|---|---|
+| `req->method` | `HTTP_GET`, `HTTP_POST`, … |
+| `req->url` | Full URL string |
+| `req->path` | Path component only |
+| `req->query_params` | `std::map<string,string>` of query parameters |
+| `req->headers` | Case-insensitive header map |
+| `req->body` | Raw body string |
+| `req->client_addr.ip` | Client IP address |
+| `req->client_addr.port` | Client port |
+| `req->GetHeader("X-Foo")` | Read a single header |
+| `req->GetParam("key")` | Read a query or path parameter |
+| `req->GetJson()` | Parse body as JSON (`hv::Json`) |
+| `req->GetForm()` | Parse `multipart/form-data` |
+| `req->GetUrlEncoded()` | Parse `application/x-www-form-urlencoded` |
+| `req->ContentType()` | Parsed `Content-Type` enum |
+| `req->ContentLength()` | Body size in bytes |
+
+Via `HttpContextPtr`, the same data is available through short accessors:
+
+```cpp
+ctx->ip()       // client IP
+ctx->param("id")
+ctx->header("Authorization")
+ctx->body()
+ctx->json()
+ctx->form("field_name")
+ctx->urlencoded("key")
+```
+
+## Response object
+
+`HttpResponse` (accessible as `resp` or via `ctx->response`) exposes:
+
+```cpp
+resp->String("hello, world");          // text/plain
+resp->Json(my_json_object);            // application/json
+resp->Data(ptr, len);                  // application/octet-stream (zero-copy)
+resp->File("path/to/file.pdf");        // reads file, sets Content-Type from extension
+resp->Redirect("/new/path");           // 302 redirect
+resp->status_code = HTTP_STATUS_NOT_FOUND;
+resp->SetHeader("X-Custom", "value");
+```
+
+Return the result of these calls directly from a sync handler — they all return the HTTP status code:
+
+```cpp
+router.GET("/data", [](HttpRequest* req, HttpResponse* resp) {
+    static char data[] = "0123456789";
+    return resp->Data(data, 10);
+});
+```
+
+## Middleware
+
+Middleware functions run before (pre-hook) or after (post-hook) route handlers. Add them with `Use()`:
+
+```cpp
+// Pre-hook: add a thread-ID response header to every request
+router.Use([](HttpRequest* req, HttpResponse* resp) {
+    resp->SetHeader("X-Request-tid", hv::to_string(hv_gettid()));
+    return HTTP_STATUS_NEXT; // continue to next handler
+});
+
+// Built-in CORS middleware (adds Access-Control-Allow-* headers)
+router.AllowCORS();
+```
+
+The handler chain order is: `headerHandler → preprocessor → middleware → processor → postprocessor`.
+
+Set `preprocessor` and `postprocessor` directly for global pre/post processing:
+
+```cpp
+router.preprocessor = [](HttpRequest* req, HttpResponse* resp) {
+    // e.g. authentication check
+    if (req->GetHeader("Authorization").empty()) {
+        resp->status_code = HTTP_STATUS_UNAUTHORIZED;
+        return HTTP_STATUS_UNAUTHORIZED;
+    }
+    return HTTP_STATUS_NEXT;
+};
+```
+
+## Static file service
+
+```cpp
+// Serve ./html/ at /
+router.Static("/", "./html");
+
+// Serve ./public/ at /static/
+router.Static("/static/", "./public");
+
+// Home page (default: index.html)
+router.home_page = "index.html";
+
+// Custom 404 page
+router.error_page = "404.html";
+```
+
+Fine-tune caching behaviour:
+
+```cpp
+router.max_file_cache_size       = 1 << 22; // cache files up to 4 MB
+router.file_cache_stat_interval  = 10;      // re-stat files every 10 s
+router.file_cache_expired_time   = 60;      // evict unchanged files after 60 s
+```
+
+### Index-of directory listing
+
+```cpp
+router.index_of = "/downloads/"; // enable directory listing for this prefix
+```
+
+## Reverse proxy
+
+Forward matching paths to an upstream server:
+
+```cpp
+// /httpbin/get => http://httpbin.org/get
+router.Proxy("/httpbin/", "http://httpbin.org/");
+```
+
+Configure proxy timeouts:
+
+```cpp
+router.proxy_connect_timeout = 5000;  // ms
+router.proxy_read_timeout    = 30000; // ms
+router.proxy_write_timeout   = 30000; // ms
+```
+
+### Forward proxy
+
+Enable a forward (CONNECT-based) HTTP proxy:
+
+```cpp
+router.EnableForwardProxy();
+router.AddTrustProxy("*httpbin.org");  // allow proxying to *.httpbin.org
+// router.AddNoProxy("internal.corp"); // never proxy this host
+```
+
+```bash
+curl http://httpbin.org/get --proxy http://127.0.0.1:8080
+```
+
+<AccordionGroup>
+
+<Accordion title="Keep-alive and connection timeout">
+`keepalive_timeout` controls how long an idle connection is held open (default 75 000 ms):
+
+```cpp
+router.keepalive_timeout = 75000; // ms (0 = disable keep-alive)
+```
+</Accordion>
+
+<Accordion title="Chunked transfer encoding">
+Use `HttpResponseWriter` directly in an async handler to stream a response in chunks:
+
+```cpp
+router.GET("/chunked", [](const HttpRequestPtr& req,
+                          const HttpResponseWriterPtr& writer) {
+    writer->Begin();
+    writer->EndHeaders("Transfer-Encoding", "chunked");
+    for (int i = 0; i < 10; ++i) {
+        std::string chunk = "chunk " + std::to_string(i) + "\n";
+        writer->WriteChunked(chunk);
+        hv_delay(100); // simulate slow producer
+    }
+    writer->EndChunked();
+    writer->End();
+});
+```
+</Accordion>
+
+<Accordion title="Server-Sent Events (SSE)">
+SSE uses `EndHeaders` to open the stream and `SSEvent` to push events:
+
+```cpp
+router.GET("/sse", [](const HttpRequestPtr& req,
+                      const HttpResponseWriterPtr& writer) {
+    writer->Begin();
+    writer->EndHeaders("Content-Type", "text/event-stream");
+    for (int i = 0; i < 5; ++i) {
+        std::string data = "count=" + std::to_string(i);
+        writer->SSEvent(data); // sends: data: count=N\n\n
+        hv_delay(1000);
+    }
+    writer->close(true);
+});
+```
+
+`SSEvent` accepts an optional event name (default `"message"`):
+
+```cpp
+writer->SSEvent(json_payload, "update");
+```
+</Accordion>
+
+<Accordion title="File upload">
+Access uploaded files from `multipart/form-data` requests:
+
+```cpp
+router.POST("/upload", [](HttpRequest* req, HttpResponse* resp) {
+    // Save the form field named "file" to the uploads/ directory
+    int ret = req->SaveFormFile("file", "uploads/");
+    if (ret != 200) {
+        resp->status_code = HTTP_STATUS_BAD_REQUEST;
+        return HTTP_STATUS_BAD_REQUEST;
+    }
+    return resp->String("upload ok");
+});
+```
+</Accordion>
+
+<Accordion title="File download with Content-Disposition">
+Set `Content-Disposition` to trigger a browser download:
+
+```cpp
+router.GET("/download/{filename}", [](const HttpContextPtr& ctx) {
+    std::string filename = ctx->param("filename");
+    std::string filepath = "files/" + filename;
+    ctx->response->SetHeader(
+        "Content-Disposition",
+        "attachment; filename=\"" + filename + "\""
+    );
+    return ctx->sendFile(filepath.c_str());
+});
+```
+</Accordion>
+
+<Accordion title="Rate limiting">
+Limit the response send rate per connection (unit: KB/s):
+
+```cpp
+router.limit_rate = 1024; // 1 MB/s per connection (-1 = unlimited)
+```
+</Accordion>
+
+</AccordionGroup>
+
+## Multithreading and multi-process
+
+```cpp
+HttpServer server(&router);
+server.setPort(8080);
+
+// Worker threads (shared memory, recommended for most deployments)
+server.setThreadNum(4);
+
+// Worker processes (separate memory, for multi-core isolation)
+// server.setProcessNum(4);
+
+// Maximum connections per worker (default: 1024)
+server.setMaxWorkerConnectionNum(2048);
+
+server.run();
+```
+
+<Note>
+`setProcessNum` and `setThreadNum` are mutually exclusive. Use threads for shared state and processes for stricter isolation.
+</Note>
+
+Worker lifecycle hooks:
+
+```cpp
+server.onWorkerStart = []() {
+    printf("worker started, tid=%ld\n", hv_gettid());
+};
+server.onWorkerStop = []() {
+    printf("worker stopped\n");
+};
+```
+
+## Running HTTP and HTTPS on the same server
+
+```cpp
+HttpServer server(&router);
+server.port       = 8080;  // plain HTTP
+server.https_port = 8443;  // HTTPS
+
+hssl_ctx_opt_t param;
+memset(&param, 0, sizeof(param));
+param.crt_file = "cert/server.crt";
+param.key_file = "cert/server.key";
+param.endpoint = HSSL_SERVER;
+if (server.newSslCtx(&param) != 0) {
+    fprintf(stderr, "new SSL_CTX failed!\n");
+    return -1;
+}
+
+server.start(); // non-blocking
+```
+
+See the [SSL/TLS guide](/guides/ssl-tls) for full details on certificate configuration.
+
+## WebSocket alongside HTTP
+
+Attach a `WebSocketService` to the same `HttpServer` to handle both HTTP and WebSocket connections on the same port:
+
+```cpp
+#include "WebSocketServer.h"
+using namespace hv;
+
+HttpService router;
+router.GET("/ping", [](HttpRequest* req, HttpResponse* resp) {
+    return resp->String("pong");
+});
+
+WebSocketService ws;
+ws.onopen = [](const WebSocketChannelPtr& channel, const HttpRequestPtr& req) {
+    printf("WebSocket opened: %s\n", req->Path().c_str());
+    channel->send("hello from server");
+};
+ws.onmessage = [](const WebSocketChannelPtr& channel, const std::string& msg) {
+    printf("recv: %s\n", msg.c_str());
+    channel->send(msg); // echo
+};
+ws.onclose = [](const WebSocketChannelPtr& channel) {
+    printf("WebSocket closed\n");
+};
+ws.setPingInterval(30000); // ms
+
+HttpServer server;
+server.service = &router;
+server.ws      = &ws;
+server.port    = 8080;
+server.run();
+```
+
+HTTP upgrades to WebSocket automatically when the client sends an `Upgrade: websocket` handshake.
+
+## Listing all registered routes
+
+```cpp
+router.GET("/paths", [&router](HttpRequest* req, HttpResponse* resp) {
+    return resp->Json(router.Paths());
+});
+```

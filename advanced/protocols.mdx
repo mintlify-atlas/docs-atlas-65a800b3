@@ -1,0 +1,336 @@
+---
+title: Protocol Support
+description: Built-in framing modes, application-layer protocols, JSON-RPC, Protobuf-RPC, KCP, and SOCKS5 in libhv.
+---
+
+libhv provides both low-level framing helpers (unpack modes) and optional high-level protocol modules for DNS, FTP, SMTP, ICMP, JSON-RPC, Protobuf-RPC, and SOCKS5.
+
+---
+
+## Automatic message framing (unpack)
+
+Raw TCP is a byte stream; without framing every application reinvents the same boundary-detection code. libhv solves this at the I/O layer with `hio_set_unpack`. Once set, your `onMessage` callback receives exactly one complete application message per call.
+
+### Unpack modes
+
+```c
+typedef enum {
+    UNPACK_MODE_NONE       = 0,
+    UNPACK_BY_FIXED_LENGTH = 1, // Not recommended
+    UNPACK_BY_DELIMITER    = 2, // Suitable for text protocols
+    UNPACK_BY_LENGTH_FIELD = 3, // Suitable for binary protocols
+} unpack_mode_e;
+```
+
+### `unpack_setting_t` fields
+
+```c
+typedef struct unpack_setting_s {
+    unpack_mode_e  mode;
+    unsigned int   package_max_length;  // default 2 MB
+    union {
+        // UNPACK_BY_FIXED_LENGTH
+        struct { unsigned int fixed_length; };
+
+        // UNPACK_BY_DELIMITER
+        struct {
+            unsigned char  delimiter[8]; // up to 8 bytes
+            unsigned short delimiter_bytes;
+        };
+
+        // UNPACK_BY_LENGTH_FIELD
+        struct {
+            unsigned short  body_offset;          // = head length
+            unsigned short  length_field_offset;
+            unsigned short  length_field_bytes;
+            short           length_adjustment;
+            unpack_coding_e length_field_coding;  // BIG_ENDIAN / LITTLE_ENDIAN / VARINT / ASN1
+        };
+    };
+} unpack_setting_t;
+```
+
+### Mode 1 — Fixed length
+
+Every message is exactly `fixed_length` bytes. Rarely used in practice but useful for sensors or hardware protocols.
+
+```c
+unpack_setting_t s;
+memset(&s, 0, sizeof(s));
+s.mode          = UNPACK_BY_FIXED_LENGTH;
+s.fixed_length  = 64;
+hio_set_unpack(io, &s);
+```
+
+### Mode 2 — Delimiter
+
+Messages are separated by a byte sequence. Ideal for line-based text protocols.
+
+```c
+// FTP-style: delimit on CRLF
+unpack_setting_t ftp_unpack;
+memset(&ftp_unpack, 0, sizeof(ftp_unpack));
+ftp_unpack.package_max_length = DEFAULT_PACKAGE_MAX_LENGTH;
+ftp_unpack.mode               = UNPACK_BY_DELIMITER;
+ftp_unpack.delimiter[0]       = '\r';
+ftp_unpack.delimiter[1]       = '\n';
+ftp_unpack.delimiter_bytes    = 2;
+hio_set_unpack(io, &ftp_unpack);
+
+// JSON-RPC over TCP (null-terminated strings)
+unpack_setting_t jsonrpc_unpack;
+memset(&jsonrpc_unpack, 0, sizeof(unpack_setting_t));
+jsonrpc_unpack.mode               = UNPACK_BY_DELIMITER;
+jsonrpc_unpack.package_max_length = DEFAULT_PACKAGE_MAX_LENGTH;
+jsonrpc_unpack.delimiter[0]       = '\0';
+jsonrpc_unpack.delimiter_bytes    = 1;
+hio_set_unpack(io, &jsonrpc_unpack);
+```
+
+### Mode 3 — Length field
+
+A fixed-width integer in the message header declares the body size. This is the standard approach for binary protocols.
+
+```c
+// MQTT variable-length encoding
+unpack_setting_t mqtt_unpack = {
+    .mode                 = UNPACK_BY_LENGTH_FIELD,
+    .package_max_length   = DEFAULT_PACKAGE_MAX_LENGTH,
+    .body_offset          = 2,
+    .length_field_offset  = 1,
+    .length_field_bytes   = 1,
+    .length_field_coding  = ENCODE_BY_VARINT,
+};
+
+// gRPC (5-byte header: 1 flag byte + 4-byte big-endian length)
+unpack_setting_t grpc_unpack = {
+    .mode                 = UNPACK_BY_LENGTH_FIELD,
+    .package_max_length   = DEFAULT_PACKAGE_MAX_LENGTH,
+    .body_offset          = 5,
+    .length_field_offset  = 1,
+    .length_field_bytes   = 4,
+    .length_field_coding  = ENCODE_BY_BIG_ENDIAN,
+};
+
+hio_set_unpack(io, &grpc_unpack);
+```
+
+<Note>
+The `unpack_setting_t` pointed to by `hio_set_unpack` must remain valid for the lifetime of the I/O handle. Store it as a global or in a long-lived struct; do not allocate it on the stack of a transient callback.
+</Note>
+
+---
+
+## Protocol module (DNS, FTP, SMTP, ICMP)
+
+Enable with `WITH_PROTOCOL=yes` (Makefile) or `-DWITH_PROTOCOL=ON` (CMake).
+
+The protocol module lives in `protocol/` and provides thin synchronous helpers on top of the underlying sockets.
+
+| Header | Key API | Use |
+|---|---|---|
+| `protocol/dns.h` | `nslookup`, `dns_query` | Resolve hostnames |
+| `protocol/ftp.h` | `ftp_connect`, `ftp_login`, `ftp_upload`, `ftp_download` | FTP transfers |
+| `protocol/smtp.h` | `sendmail` | Send email |
+| `protocol/icmp.h` | `ping(host, cnt)` | ICMP echo (ping) |
+
+### DNS example
+
+```c
+#include "dns.h"
+
+// Simple hostname resolution
+uint32_t addrs[4];
+int ret = nslookup("www.example.com", addrs, 4, "1.1.1.1" /*dns server*/);
+```
+
+### ICMP ping example
+
+```c
+#include "icmp.h"
+
+int ok_count = ping("8.8.8.8", 4 /*count*/);
+printf("%d/4 pings succeeded\n", ok_count);
+```
+
+### SMTP example
+
+```c
+#include "smtp.h"
+
+// sendmail sends a plain-text email
+sendmail("smtp.example.com", 587, "user@example.com", "pass",
+         "to@example.com", "Subject", "Body text");
+```
+
+---
+
+## JSON-RPC
+
+JSON-RPC over TCP uses `UNPACK_BY_DELIMITER` with a null byte (`\0`) as separator. The server parses the JSON payload and dispatches to a router table.
+
+From [`examples/jsonrpc/`](https://github.com/ithewei/libhv/blob/master/examples/jsonrpc/):
+
+```c
+// Build & run
+// make jsonrpc
+// bin/jsonrpc_server 1234
+// bin/jsonrpc_client 127.0.0.1 1234 add 1 2
+
+// Server: configure unpack, then route by "method" key
+static unpack_setting_t jsonrpc_unpack_setting;
+
+int main(int argc, char** argv) {
+    int port = atoi(argv[1]);
+
+    memset(&jsonrpc_unpack_setting, 0, sizeof(unpack_setting_t));
+    jsonrpc_unpack_setting.mode               = UNPACK_BY_DELIMITER;
+    jsonrpc_unpack_setting.package_max_length = DEFAULT_PACKAGE_MAX_LENGTH;
+    jsonrpc_unpack_setting.delimiter[0]       = '\0';
+    jsonrpc_unpack_setting.delimiter_bytes    = 1;
+
+    hloop_t* loop = hloop_new(0);
+    hloop_create_tcp_server(loop, "0.0.0.0", port, on_accept);
+    hloop_run(loop);
+    hloop_free(&loop);
+    return 0;
+}
+
+static void on_accept(hio_t* io) {
+    hio_setcb_close(io, on_close);
+    hio_setcb_read(io, on_recv);
+    hio_set_unpack(io, &jsonrpc_unpack_setting);  // install framer
+    hio_read(io);
+}
+
+static void on_recv(hio_t* io, void* readbuf, int readbytes) {
+    // Each call delivers exactly one null-terminated JSON string
+    cJSON* jreq = cJSON_Parse((char*)readbuf);
+    // ... route & build jres ...
+    char* resp_str = cJSON_PrintUnformatted(jres);
+    hio_write(io, resp_str, strlen(resp_str) + 1); // +1 for \0
+    // ...
+}
+```
+
+---
+
+## Protobuf-RPC
+
+The protorpc example uses a 12-byte binary header with a 4-byte big-endian body length, combined with `UNPACK_BY_LENGTH_FIELD`:
+
+```
+protocol:4 + version:1 + flags:1 + reserved:2 + length:4 = 12 bytes
+```
+
+From [`examples/protorpc/protorpc_server.cpp`](https://github.com/ithewei/libhv/blob/master/examples/protorpc/protorpc_server.cpp):
+
+```cpp
+#include "TcpServer.h"
+#include "protorpc.h"
+using namespace hv;
+
+class ProtoRpcServer : public TcpServer {
+public:
+    ProtoRpcServer() : TcpServer() {
+        onMessage = handleMessage;
+
+        unpack_setting_t s;
+        memset(&s, 0, sizeof(s));
+        s.mode                = UNPACK_BY_LENGTH_FIELD;
+        s.package_max_length  = DEFAULT_PACKAGE_MAX_LENGTH;
+        s.body_offset         = PROTORPC_HEAD_LENGTH;           // 12
+        s.length_field_offset = PROTORPC_HEAD_LENGTH_FIELD_OFFSET; // 8
+        s.length_field_bytes  = PROTORPC_HEAD_LENGTH_FIELD_BYTES;  // 4
+        s.length_field_coding = ENCODE_BY_BIG_ENDIAN;
+        setUnpack(&s);
+    }
+
+    static void handleMessage(const SocketChannelPtr& channel, Buffer* buf) {
+        protorpc_message msg;
+        memset(&msg, 0, sizeof(msg));
+        protorpc_unpack(&msg, buf->data(), buf->size());
+
+        protorpc::Request  req;
+        protorpc::Response res;
+        req.ParseFromArray(msg.body, msg.head.length);
+        // ... route ...
+        msg.head.length = res.ByteSize();
+        int packlen = protorpc_package_length(&msg.head);
+        // ... serialize and write back ...
+        channel->write(writebuf, packlen);
+    }
+};
+
+int main(int argc, char** argv) {
+    ProtoRpcServer srv;
+    srv.listen(atoi(argv[1]));
+    srv.setThreadNum(4);
+    srv.start();
+    while (1) hv_sleep(1);
+    return 0;
+}
+```
+
+Build requirements:
+
+```bash
+# Install protobuf first, then:
+make protorpc
+```
+
+---
+
+## KCP / Reliable UDP (`WITH_KCP`)
+
+KCP (also called RUDP in libhv) provides ordered, reliable transmission over UDP. It sacrifices bandwidth efficiency for lower latency than TCP.
+
+Enable at build time:
+
+```bash
+# Makefile
+./configure --with-kcp && make
+
+# CMake
+cmake -B build -DWITH_KCP=ON && cmake --build build
+```
+
+When `WITH_KCP` is enabled, `WITH_RUDP` is automatically defined. The KCP transport is used like a standard `hio_t`:
+
+```c
+#if WITH_KCP
+    hio_t* io = hloop_create_udp_server(loop, host, port);
+    hio_settype(io, HIO_TYPE_KCP);
+#endif
+```
+
+See `examples/kcptun/` for a complete KCP tunnel example.
+
+---
+
+## SOCKS5 proxy server
+
+libhv includes a full SOCKS5 proxy server example in [`examples/socks5_proxy_server.c`](https://github.com/ithewei/libhv/blob/master/examples/socks5_proxy_server.c) that supports:
+
+- No-auth and username/password authentication
+- IPv4, IPv6, and FQDN address types
+- Transparent TCP upstream proxying via `hio_setup_tcp_upstream`
+
+```bash
+# Build and run
+make examples
+bin/socks5_proxy_server 1080
+# With authentication
+bin/socks5_proxy_server 1080 myuser mypass
+
+# Test with curl
+curl -v http://www.example.com/ --proxy socks5://127.0.0.1:1080
+curl -v http://www.example.com/ --proxy socks5://myuser:mypass@127.0.0.1:1080
+```
+
+The key pattern is `hio_setup_tcp_upstream`, which wires two `hio_t` handles together so data flows bidirectionally without manual relay callbacks:
+
+```c
+// After resolving the upstream address:
+hio_t* upstream_io = hio_setup_tcp_upstream(io, upstream_host, upstream_port, /*ssl=*/0);
+```

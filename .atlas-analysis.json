@@ -1,0 +1,113 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "libhv",
+  "projectDescription": "A cross-platform C/C++ network library providing event-loop based networking with support for TCP, UDP, SSL/TLS, HTTP, WebSocket, and MQTT.",
+  "theme": "aspen",
+  "primaryColor": "#848c8e",
+  "lightColor": "#11161e",
+  "darkColor": "#cfd0d2",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "installation",
+              "quickstart"
+            ]
+          },
+          {
+            "group": "Guides",
+            "pages": [
+              "guides/event-loop",
+              "guides/tcp",
+              "guides/udp",
+              "guides/ssl-tls",
+              "guides/http-server",
+              "guides/http-client",
+              "guides/websocket",
+              "guides/mqtt"
+            ]
+          },
+          {
+            "group": "Advanced",
+            "pages": [
+              "advanced/configuration",
+              "advanced/multithreading",
+              "advanced/protocols",
+              "advanced/performance"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Event Loop",
+            "pages": [
+              "api/event-loop",
+              "api/io",
+              "api/timer"
+            ]
+          },
+          {
+            "group": "Networking",
+            "pages": [
+              "api/tcp-server",
+              "api/tcp-client",
+              "api/udp-server",
+              "api/udp-client"
+            ]
+          },
+          {
+            "group": "HTTP",
+            "pages": [
+              "api/http-server",
+              "api/http-client",
+              "api/websocket"
+            ]
+          },
+          {
+            "group": "Utilities",
+            "pages": [
+              "api/mqtt",
+              "api/base-utilities"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Cross-platform support (Linux, Windows, macOS, Android, iOS, BSD, Solaris)",
+    "High-performance EventLoop with non-blocking I/O, timers, and idle events",
+    "TCP/UDP client/server with heartbeat, reconnect, and upstream proxy",
+    "Built-in protocol unpacking modes (FixedLength, Delimiter, LengthField)",
+    "SSL/TLS support via OpenSSL, GnuTLS, or mbedTLS",
+    "HTTP/1.x, HTTP/2, and gRPC client/server with RESTful routing",
+    "WebSocket client and server support",
+    "MQTT client support",
+    "KCP/RUDP support for unreliable data protocols",
+    "Python requests-style HTTP client API and Gin-style HTTP server API"
+  ],
+  "publicApiSurface": [
+    "hloop_t / EventLoop — core event loop",
+    "hio_t — I/O event handle",
+    "TcpServer / TcpClient — C++ TCP server and client",
+    "UdpServer / UdpClient — C++ UDP server and client",
+    "HttpServer / HttpService — HTTP server with routing and middleware",
+    "HttpClient — HTTP client",
+    "requests::get/post/put/patch/Delete — Python-requests style HTTP API",
+    "axios::get/post/put/patch/Delete — axios-style HTTP API",
+    "WebSocketServer / WebSocketClient — WebSocket support",
+    "MqttClient / mqtt_client_* — MQTT client",
+    "hssl_ctx_* — SSL/TLS context management",
+    "htimer_add / setTimeout / setInterval — timer API",
+    "hlog* / logger_* — logging",
+    "EventLoopThreadPool — multi-threaded event loop"
+  ]
+}

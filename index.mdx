@@ -1,97 +1,119 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "libhv — C/C++ Network Library"
+description: "A cross-platform network library for building TCP/UDP/SSL/HTTP/WebSocket/MQTT clients and servers. Simpler API than libevent, libev, and libuv."
 ---
 
-## Setting up
+libhv provides a high-performance event loop with non-blocking I/O and a rich set of protocols — making it easy to build robust network applications in C and C++.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Installation" icon="download" href="/installation">
+    Build and install libhv using Makefile, CMake, vcpkg, or xmake
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Write your first TCP server or HTTP server in minutes
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Guides" icon="book-open" href="/guides/event-loop">
+    In-depth guides for TCP, UDP, HTTP, WebSocket, MQTT, and SSL
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="API Reference" icon="code" href="/api/event-loop">
+    Full API reference for all public C and C++ interfaces
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Why libhv?
 
-Everything you need to create world-class documentation.
+libhv is designed to be easier to use than libevent, libev, and libuv while delivering comparable or better performance. It brings a modern, high-level API to C/C++ networking.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={2}>
+  <Card title="Cross-platform" icon="globe">
+    Runs on Linux, Windows, macOS, Android, iOS, BSD, and Solaris. Uses epoll, kqueue, IOCP, or poll depending on the platform.
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Rich protocols" icon="network-wired">
+    Built-in support for TCP, UDP, SSL/TLS, HTTP/1.x, HTTP/2, WebSocket, MQTT, KCP, and more.
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="Familiar API style" icon="wand-magic-sparkles">
+    HTTP client styled like Python requests. HTTP server styled like Go Gin. Async client styled like JavaScript axios.
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="High performance" icon="bolt">
+    Outperforms libevent, libuv, and asio in echo server benchmarks. Comparable throughput to nginx for HTTP serving.
   </Card>
-</Columns>
+</CardGroup>
 
-## Need inspiration?
+## Get started
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Steps>
+  <Step title="Install libhv">
+    Clone and build, or use a package manager:
+    ```bash
+    git clone https://github.com/ithewei/libhv.git
+    cd libhv
+    ./configure
+    make
+    sudo make install
+    ```
+  </Step>
+  <Step title="Write a TCP echo server">
+    ```cpp
+    #include "TcpServer.h"
+    using namespace hv;
+
+    int main() {
+        TcpServer srv;
+        srv.createsocket(1234);
+        srv.onMessage = [](const SocketChannelPtr& channel, Buffer* buf) {
+            channel->write(buf);
+        };
+        srv.setThreadNum(4);
+        srv.start();
+        while (getchar() != '\n');
+        return 0;
+    }
+    ```
+  </Step>
+  <Step title="Or launch an HTTP server">
+    ```cpp
+    #include "HttpServer.h"
+    using namespace hv;
+
+    int main() {
+        HttpService router;
+        router.GET("/ping", [](HttpRequest* req, HttpResponse* resp) {
+            return resp->String("pong");
+        });
+        HttpServer server(&router);
+        server.setPort(8080);
+        server.setThreadNum(4);
+        server.run();
+        return 0;
+    }
+    ```
+  </Step>
+  <Step title="Link against libhv">
+    ```bash
+    g++ -o myapp myapp.cpp -lhv
+    ```
+  </Step>
+</Steps>
+
+## Explore by protocol
+
+<CardGroup cols={3}>
+  <Card title="TCP" icon="plug" href="/guides/tcp">
+    TCP server and client with heartbeat, reconnect, and unpacking
+  </Card>
+  <Card title="UDP" icon="wifi" href="/guides/udp">
+    UDP server and client, broadcast, and KCP/RUDP
+  </Card>
+  <Card title="HTTP Server" icon="server" href="/guides/http-server">
+    RESTful routing, middleware, static files, SSE, and proxy
+  </Card>
+  <Card title="HTTP Client" icon="arrow-up-right-from-square" href="/guides/http-client">
+    requests-style and axios-style HTTP clients with async support
+  </Card>
+  <Card title="WebSocket" icon="arrows-left-right" href="/guides/websocket">
+    WebSocket server and client with reconnect support
+  </Card>
+  <Card title="MQTT" icon="message" href="/guides/mqtt">
+    MQTT 3.1.1 client with publish, subscribe, and TLS
+  </Card>
+</CardGroup>

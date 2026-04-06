@@ -1,0 +1,317 @@
+---
+title: WebSocket
+description: Build real-time WebSocket servers and clients with libhv, including TLS, reconnect, and mixed HTTP+WebSocket servers.
+---
+
+libhv provides first-class WebSocket support through `WebSocketServer`, `WebSocketService`, and `WebSocketClient`. WebSocket connections in libhv are represented as `WebSocketChannel` objects, which extend `SocketChannel` with framing, ping/pong, and opcode awareness.
+
+## WebSocket Server
+
+### WebSocketService
+
+`WebSocketService` holds the three event callbacks that handle the lifecycle of each WebSocket connection:
+
+```cpp
+namespace hv {
+
+struct WebSocketService {
+    std::function<void(const WebSocketChannelPtr&, const HttpRequestPtr&)>  onopen;
+    std::function<void(const WebSocketChannelPtr&, const std::string&)>     onmessage;
+    std::function<void(const WebSocketChannelPtr&)>                         onclose;
+    int ping_interval; // ms, 0 = disabled
+
+    void setPingInterval(int ms);
+};
+
+}
+```
+
+| Callback | Signature | When it fires |
+|---|---|---|
+| `onopen` | `(channel, req)` | WebSocket handshake completed |
+| `onmessage` | `(channel, msg)` | A complete text or binary frame arrives |
+| `onclose` | `(channel)` | Connection closed (either side) |
+
+### Sending messages from the server
+
+Use `channel->send()` inside any callback. The `WebSocketChannel::send` methods are mutex-protected and safe to call from any thread.
+
+```cpp
+// Send a text frame (default when passing std::string)
+channel->send("hello, client!");
+
+// Send a binary frame
+const char* buf = "\x01\x02\x03";
+channel->send(buf, 3, WS_OPCODE_BINARY);
+
+// Send a ping
+channel->sendPing();
+```
+
+### Minimal server example
+
+From [`examples/websocket_server_test.cpp`](https://github.com/ithewei/libhv/blob/master/examples/websocket_server_test.cpp):
+
+```cpp
+#include "WebSocketServer.h"
+#include "htime.h"
+using namespace hv;
+
+int main(int argc, char** argv) {
+    int port = atoi(argv[1]);
+
+    WebSocketService ws;
+
+    ws.onopen = [](const WebSocketChannelPtr& channel, const HttpRequestPtr& req) {
+        printf("onopen: GET %s\n", req->Path().c_str());
+        // Send the current time every second
+        setInterval(1000, [channel](TimerID id) {
+            if (channel->isConnected() && channel->isWriteComplete()) {
+                char str[DATETIME_FMT_BUFLEN] = {0};
+                datetime_t dt = datetime_now();
+                datetime_fmt(&dt, str);
+                channel->send(str);
+            }
+        });
+    };
+
+    ws.onmessage = [](const WebSocketChannelPtr& channel, const std::string& msg) {
+        // Distinguish text vs binary via channel->opcode
+        bool is_text = (channel->opcode == WS_OPCODE_TEXT);
+        printf("onmessage(type=%s len=%d): %.*s\n",
+               is_text ? "text" : "binary",
+               (int)msg.size(), (int)msg.size(), msg.data());
+    };
+
+    ws.onclose = [](const WebSocketChannelPtr& channel) {
+        printf("onclose\n");
+    };
+
+    WebSocketServer server;
+    server.port = port;
+    server.registerWebSocketService(&ws);
+    server.start();
+
+    while (getchar() != '\n');
+    return 0;
+}
+```
+
+### Per-connection context
+
+Attach arbitrary data to a channel using `newContextPtr` and `getContextPtr`:
+
+```cpp
+class MyContext {
+public:
+    TimerID timerID = INVALID_TIMER_ID;
+};
+
+ws.onopen = [](const WebSocketChannelPtr& channel, const HttpRequestPtr& req) {
+    auto ctx = channel->newContextPtr<MyContext>();
+    ctx->timerID = setInterval(1000, [channel](TimerID id) {
+        channel->send("tick");
+    });
+};
+
+ws.onclose = [](const WebSocketChannelPtr& channel) {
+    auto ctx = channel->getContextPtr<MyContext>();
+    if (ctx->timerID != INVALID_TIMER_ID) {
+        killTimer(ctx->timerID);
+    }
+};
+```
+
+### WebSocket alongside HTTP
+
+`WebSocketServer` extends `HttpServer`, so you can serve both HTTP routes and WebSocket connections from the same port:
+
+```cpp
+HttpService http;
+http.GET("/ping", [](const HttpContextPtr& ctx) {
+    return ctx->send("pong");
+});
+
+WebSocketService ws;
+ws.onopen   = [](const WebSocketChannelPtr& ch, const HttpRequestPtr& req) { /* ... */ };
+ws.onmessage = [](const WebSocketChannelPtr& ch, const std::string& msg)   { /* ... */ };
+ws.onclose  = [](const WebSocketChannelPtr& ch)                             { /* ... */ };
+
+WebSocketServer server;
+server.port = 9999;
+server.registerHttpService(&http);
+server.registerWebSocketService(&ws);
+server.start();
+```
+
+HTTP clients hit `/ping`, WebSocket clients upgrade at any path.
+
+### Secure WebSocket (WSS)
+
+```cpp
+server.https_port = 10000;
+
+hssl_ctx_opt_t param;
+memset(&param, 0, sizeof(param));
+param.crt_file = "cert/server.crt";
+param.key_file = "cert/server.key";
+param.endpoint = HSSL_SERVER;
+
+if (server.newSslCtx(&param) != 0) {
+    fprintf(stderr, "new SSL_CTX failed!\n");
+    return -1;
+}
+```
+
+Build with TLS support:
+
+```bash
+./configure --with-openssl && make clean && make
+```
+
+---
+
+## WebSocket Client
+
+### WebSocketClient class
+
+```cpp
+namespace hv {
+
+class WebSocketClient : public TcpClientTmpl<WebSocketChannel> {
+public:
+    std::function<void()>                        onopen;
+    std::function<void()>                        onclose;
+    std::function<void(const std::string& msg)>  onmessage;
+
+    // url = ws://host:port/path  or  wss://host:port/path
+    int  open(const char* url, const http_headers& headers = DefaultHeaders);
+    int  close();
+    int  send(const std::string& msg);                                      // text frame
+    int  send(const char* buf, int len, enum ws_opcode opcode = WS_OPCODE_BINARY);
+
+    void setPingInterval(int ms);
+    void setHttpRequest(const HttpRequestPtr& req);   // call before open()
+    const HttpResponsePtr& getHttpResponse();          // call in onopen
+};
+
+}
+```
+
+### Basic usage
+
+From [`examples/websocket_client_test.cpp`](https://github.com/ithewei/libhv/blob/master/examples/websocket_client_test.cpp):
+
+```cpp
+#include "WebSocketClient.h"
+using namespace hv;
+
+int main() {
+    WebSocketClient ws;
+
+    ws.onopen = []() {
+        printf("onopen\n");
+    };
+    ws.onmessage = [&ws](const std::string& msg) {
+        bool is_text = (ws.opcode() == WS_OPCODE_TEXT);
+        printf("onmessage(type=%s): %s\n", is_text ? "text" : "binary", msg.c_str());
+    };
+    ws.onclose = []() {
+        printf("onclose\n");
+    };
+
+    ws.open("ws://127.0.0.1:9999/");
+
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        ws.send(line);          // sends as text frame
+    }
+    return 0;
+}
+```
+
+### Text vs binary frames
+
+| Method | Opcode | Use for |
+|---|---|---|
+| `ws.send(std::string)` | `WS_OPCODE_TEXT` | UTF-8 text |
+| `ws.send(buf, len, WS_OPCODE_BINARY)` | `WS_OPCODE_BINARY` | Raw bytes |
+| `channel->send(buf, len, WS_OPCODE_TEXT)` | `WS_OPCODE_TEXT` | Text from server side |
+
+Check the received opcode in `onmessage` using `ws.opcode()` (client) or `channel->opcode` (server).
+
+### Automatic reconnect
+
+Configure `reconn_setting_t` before calling `open()`. The client will reconnect automatically after any disconnect:
+
+```cpp
+reconn_setting_t reconn;
+reconn_setting_init(&reconn);
+reconn.min_delay    = 1000;   // start with 1 s
+reconn.max_delay    = 10000;  // cap at 10 s
+reconn.delay_policy = 2;      // exponential: 1, 2, 4, 8, 10, 10 ...
+
+ws.setReconnect(&reconn);
+ws.open("ws://127.0.0.1:9999/");
+```
+
+| `delay_policy` | Behaviour | Example (min=1s, max=10s) |
+|---|---|---|
+| `0` | Fixed | 1, 1, 1, 1 ... |
+| `1` | Linear | 1, 2, 3, 4 ... 10, 10 ... |
+| `2` (default) | Exponential | 1, 2, 4, 8, 10, 10 ... |
+
+### Keep-alive ping
+
+libhv automatically sends WebSocket ping frames on an interval and closes the connection if no pong is received within three consecutive intervals:
+
+```cpp
+ws.setPingInterval(10000); // ping every 10 s
+```
+
+The default interval is 3000 ms. Set to 0 to disable.
+
+### Custom HTTP upgrade headers
+
+Pass extra headers to the HTTP upgrade request:
+
+```cpp
+http_headers headers;
+headers["Origin"] = "http://example.com/";
+ws.open("ws://127.0.0.1:9999/", headers);
+```
+
+Or replace the entire request object to use POST or custom body:
+
+```cpp
+auto req = std::make_shared<HttpRequest>();
+req->method = HTTP_POST;
+req->headers["X-App-ID"] = "my-app";
+ws.setHttpRequest(req);   // must be called before open()
+ws.open("ws://127.0.0.1:9999/");
+```
+
+### Running many clients in one event loop
+
+```cpp
+auto loop_thread = std::make_shared<EventLoopThread>();
+loop_thread->start();
+
+for (int i = 0; i < 100; ++i) {
+    auto* client = new WebSocketClient(loop_thread->loop());
+    client->onmessage = [](const std::string& msg) { /* ... */ };
+    client->open("ws://127.0.0.1:9999/");
+}
+
+while (getchar() != '\n');
+loop_thread->stop();
+loop_thread->join();
+```
+
+### Secure WebSocket client (WSS)
+
+```bash
+bin/websocket_client_test wss://127.0.0.1:10000/
+```
+
+The scheme `wss://` triggers `withTLS()` automatically. Build with `--with-openssl` to enable TLS.

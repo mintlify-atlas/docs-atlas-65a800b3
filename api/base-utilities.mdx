@@ -1,0 +1,580 @@
+---
+title: "Base Utilities"
+description: "API reference for libhv utilities — logging, string helpers, file I/O, encoding, time, and thread pool."
+---
+
+## Logging (`hlog.h`)
+
+**Header:** `base/hlog.h`
+
+libhv provides a thread-safe, file-rotating logger. The default logger (`hlog`) writes to a file named `libhv.<date>.log` in the current directory.
+
+### Log-level macros
+
+```c
+hlogd(fmt, ...)   // DEBUG
+hlogi(fmt, ...)   // INFO
+hlogw(fmt, ...)   // WARN
+hloge(fmt, ...)   // ERROR
+hlogf(fmt, ...)   // FATAL
+```
+
+Each macro appends `[filename:line:function]` automatically. Aliases `LOGD`, `LOGI`, `LOGW`, `LOGE`, `LOGF` are also defined when those names are not already taken.
+
+```c
+hlogi("server started on port %d", 8080);
+hloge("failed to open file: %s", path);
+```
+
+### Log levels
+
+```c
+typedef enum {
+    LOG_LEVEL_VERBOSE = 0,
+    LOG_LEVEL_DEBUG,
+    LOG_LEVEL_INFO,
+    LOG_LEVEL_WARN,
+    LOG_LEVEL_ERROR,
+    LOG_LEVEL_FATAL,
+    LOG_LEVEL_SILENT
+} log_level_e;
+```
+
+### Built-in logger handlers
+
+```c
+void stdout_logger(int loglevel, const char* buf, int len)
+void stderr_logger(int loglevel, const char* buf, int len)
+void file_logger  (int loglevel, const char* buf, int len)
+```
+
+Pass one of these (or a custom function) to `logger_set_handler`.
+
+### `logger_create` / `logger_destroy`
+
+```c
+logger_t* logger_create()
+void      logger_destroy(logger_t* logger)
+```
+
+Creates an independent logger instance. The default logger is accessed via the `hlog` macro.
+
+### Configuration
+
+```c
+void logger_set_handler  (logger_t* logger, logger_handler fn)
+void logger_set_level    (logger_t* logger, int level)          // log_level_e
+void logger_set_level_by_str(logger_t* logger, const char* level) // "DEBUG", "INFO", etc.
+void logger_set_format   (logger_t* logger, const char* format)
+void logger_set_max_bufsize(logger_t* logger, unsigned int bufsize)
+void logger_enable_color (logger_t* logger, int on)
+int  logger_print        (logger_t* logger, int level, const char* fmt, ...)
+```
+
+### File output configuration
+
+```c
+void logger_set_file        (logger_t* logger, const char* filepath)
+void logger_set_max_filesize(logger_t* logger, unsigned long long filesize)  // bytes
+void logger_set_max_filesize_by_str(logger_t* logger, const char* filesize)  // "16M", "1G"
+void logger_set_remain_days (logger_t* logger, int days)
+void logger_set_truncate_percent(logger_t* logger, float percent)  // e.g. 0.99
+void logger_enable_fsync    (logger_t* logger, int on)
+void logger_fsync           (logger_t* logger)
+const char* logger_get_cur_file(logger_t* logger)
+```
+
+### Default logger macros
+
+```c
+#define hlog                         hv_default_logger()
+#define hlog_set_file(filepath)      logger_set_file(hlog, filepath)
+#define hlog_set_level(level)        logger_set_level(hlog, level)
+#define hlog_set_level_by_str(level) logger_set_level_by_str(hlog, level)
+#define hlog_set_handler(fn)         logger_set_handler(hlog, fn)
+#define hlog_set_format(format)      logger_set_format(hlog, format)
+#define hlog_set_max_filesize(size)  logger_set_max_filesize(hlog, size)
+#define hlog_set_remain_days(days)   logger_set_remain_days(hlog, days)
+#define hlog_enable_fsync()          logger_enable_fsync(hlog, 1)
+#define hlog_get_cur_file()          logger_get_cur_file(hlog)
+#define hlog_disable()               logger_set_level(hlog, LOG_LEVEL_SILENT)
+```
+
+### Log format specifiers
+
+The default format is `"%y-%m-%d %H:%M:%S.%z %L %s"`.
+
+| Specifier | Meaning |
+|---|---|
+| `%y` | Year |
+| `%m` | Month |
+| `%d` | Day |
+| `%H` | Hour |
+| `%M` | Minute |
+| `%S` | Second |
+| `%z` | Millisecond |
+| `%Z` | Microsecond |
+| `%l` | First character of level |
+| `%L` | Full level string (e.g. `"INFO "`) |
+| `%s` | Log message |
+
+### Example — write to a rotating file
+
+```c
+#include "hlog.h"
+
+int main() {
+    hlog_set_file("/var/log/myapp.log");
+    hlog_set_level(LOG_LEVEL_DEBUG);
+    hlog_set_max_filesize(16 * 1024 * 1024);  // 16 MB
+    hlog_set_remain_days(7);
+    hlog_enable_fsync();
+
+    hlogi("application started");
+    hlogd("debug value = %d", 42);
+    return 0;
+}
+```
+
+---
+
+## String utilities
+
+### C API (`base/hbase.h`)
+
+```c
+char* hv_strupper   (char* str)          // in-place uppercase; returns str
+char* hv_strlower   (char* str)          // in-place lowercase; returns str
+char* hv_strreverse (char* str)          // in-place reverse; returns str
+
+bool  hv_strstartswith(const char* str, const char* start)
+bool  hv_strendswith  (const char* str, const char* end)
+bool  hv_strcontains  (const char* str, const char* sub)
+bool  hv_wildcard_match(const char* str, const char* pattern)  // * and ? wildcards
+
+char* hv_strncpy(char* dest, const char* src, size_t n)   // safe strncpy (n = sizeof(buf))
+char* hv_strncat(char* dest, const char* src, size_t n)   // safe strncat (n = sizeof(buf))
+
+const char* hv_basename  (const char* filepath)   // last path component
+const char* hv_suffixname(const char* filename)   // file extension (without dot)
+```
+
+### C++ API (`cpputil/hstring.h`)
+
+**Namespace:** `hv`
+
+```cpp
+// Type conversion
+template<typename T> std::string to_string(const T& t)
+template<typename T> T           from_string(const std::string& str)
+
+// Case
+std::string& toupper(std::string& str)    // in-place
+std::string& tolower(std::string& str)    // in-place
+std::string& reverse(std::string& str)    // in-place
+
+// Predicates
+bool startswith(const std::string& str, const std::string& start)
+bool endswith  (const std::string& str, const std::string& end)
+bool contains  (const std::string& str, const std::string& sub)
+
+// Formatting
+std::string asprintf(const char* fmt, ...)
+
+// Splitting and joining
+StringList split  (const std::string& str, char delim = ',')
+hv::KeyValue splitKV(const std::string& str,
+                     char kv_kv = '&',
+                     char k_v   = '=')
+
+// Trimming
+std::string trim      (const std::string& str, const char* chars = " \t\r\n")
+std::string ltrim     (const std::string& str, const char* chars = " \t\r\n")
+std::string rtrim     (const std::string& str, const char* chars = " \t\r\n")
+std::string trim_pairs(const std::string& str, const char* pairs = "{}[]()<>\"\"\'\'``")
+
+// Replace
+std::string replace   (const std::string& str, const std::string& find, const std::string& rep)
+std::string replaceAll(const std::string& str, const std::string& find, const std::string& rep)
+```
+
+**Type aliases:**
+```cpp
+typedef std::vector<std::string> StringList;
+```
+
+**Sentinel values:**
+```cpp
+extern std::string                        empty_string;
+extern std::map<std::string, std::string> empty_map;
+```
+
+**Example:**
+```cpp
+#include "hstring.h"
+using namespace hv;
+
+std::string s = "  Hello, World!  ";
+s = trim(s);              // "Hello, World!"
+tolower(s);               // "hello, world!"
+
+StringList parts = split("a,b,c,d");  // {"a", "b", "c", "d"}
+
+int n = from_string<int>("42");
+std::string str = to_string(3.14);
+```
+
+---
+
+## File utilities
+
+### C API (`base/hbase.h`)
+
+```c
+bool   hv_exists (const char* path)
+bool   hv_isdir  (const char* path)
+bool   hv_isfile (const char* path)
+bool   hv_islink (const char* path)
+size_t hv_filesize(const char* filepath)
+
+int    hv_mkdir_p(const char* dir)    // mkdir -p
+int    hv_rmdir_p(const char* dir)    // rmdir -p
+```
+
+### `HFile` class (`cpputil/hfile.h`)
+
+```cpp
+class HFile {
+public:
+    char  filepath[MAX_PATH];
+    FILE* fp;
+
+    HFile();
+    ~HFile();   // calls close() automatically
+
+    int    open  (const char* filepath, const char* mode)  // fopen modes: "r","w","rb","wb","a"...
+    void   close ()
+    bool   isopen()
+    int    remove()
+    int    rename(const char* newpath)
+
+    size_t read     (void* ptr, size_t len)
+    size_t write    (const void* ptr, size_t len)
+    size_t write    (const std::string& str)
+    int    seek     (size_t offset, int whence = SEEK_SET)
+    int    tell     ()
+    int    flush    ()
+
+    static size_t size(const char* filepath)
+    size_t        size()
+
+    size_t readall (HBuf& buf)
+    size_t readall (std::string& str)
+    bool   readline(std::string& str)
+    int    readrange(std::string& str, size_t from = 0, size_t to = 0)
+};
+```
+
+<ParamField path="mode" type="const char*">
+  Standard `fopen` mode string: `"r"` (read), `"w"` (write/truncate), `"a"` (append), `"rb"` (read binary), `"wb"` (write binary), etc.
+</ParamField>
+
+**Example:**
+```cpp
+#include "hfile.h"
+
+HFile f;
+if (f.open("/tmp/data.bin", "wb") == 0) {
+    f.write("hello\n", 6);
+    f.close();
+}
+
+// Read entire file into a string
+HFile g;
+g.open("/tmp/data.bin", "rb");
+std::string contents;
+g.readall(contents);
+```
+
+---
+
+## Encoding utilities
+
+### Base64 (`util/base64.h`)
+
+<CodeGroup>
+
+```c C
+#include "base64.h"
+
+// Returns number of bytes written to out
+int hv_base64_encode(const unsigned char* in,  unsigned int inlen,  char* out)
+int hv_base64_decode(const char*          in,  unsigned int inlen,  unsigned char* out)
+
+// Output buffer size macros
+#define BASE64_ENCODE_OUT_SIZE(s)   (((s) + 2) / 3 * 4)
+#define BASE64_DECODE_OUT_SIZE(s)   (((s) + 3) / 4 * 3)
+```
+
+```cpp C++
+#include "base64.h"
+using namespace hv;
+
+std::string encoded = Base64Encode((const unsigned char*)"hello", 5);
+std::string decoded = Base64Decode(encoded.c_str());
+```
+
+</CodeGroup>
+
+### MD5 (`util/md5.h`)
+
+```c
+#include "md5.h"
+
+// One-shot: compute raw 16-byte digest
+void hv_md5(unsigned char* input, unsigned int inputlen, unsigned char digest[16])
+
+// One-shot: compute lowercase hex string (null-terminated if outputlen > 32)
+void hv_md5_hex(unsigned char* input, unsigned int inputlen,
+                char* output, unsigned int outputlen)
+
+// Streaming API
+typedef struct { ... } HV_MD5_CTX;
+void HV_MD5Init  (HV_MD5_CTX* ctx)
+void HV_MD5Update(HV_MD5_CTX* ctx, unsigned char* input, unsigned int inputlen)
+void HV_MD5Final (HV_MD5_CTX* ctx, unsigned char digest[16])
+```
+
+**Example:**
+```c
+char hex[33];
+hv_md5_hex((unsigned char*)"password", 8, hex, sizeof(hex));
+printf("MD5: %s\n", hex);  // 5f4dcc3b5aa765d61d8327deb882cf99
+```
+
+### SHA-1 (`util/sha1.h`)
+
+```c
+#include "sha1.h"
+
+// One-shot: compute raw 20-byte digest
+void hv_sha1(unsigned char* input, uint32_t inputlen, unsigned char digest[20])
+
+// One-shot: compute lowercase hex string (null-terminated if outputlen > 40)
+void hv_sha1_hex(unsigned char* input, uint32_t inputlen,
+                 char* output, uint32_t outputlen)
+
+// Streaming API
+typedef struct { ... } HV_SHA1_CTX;
+void HV_SHA1Init  (HV_SHA1_CTX* context)
+void HV_SHA1Update(HV_SHA1_CTX* context, const unsigned char* data, uint32_t len)
+void HV_SHA1Final (unsigned char digest[20], HV_SHA1_CTX* context)
+
+// Hash a C string directly
+void HV_SHA1(char* hash_out, const char* str, uint32_t len)
+```
+
+---
+
+## Time utilities (`base/htime.h`)
+
+### `datetime_t`
+
+```c
+typedef struct datetime_s {
+    int year;
+    int month;   // 1-12
+    int day;     // 1-31
+    int hour;    // 0-23
+    int min;     // 0-59
+    int sec;     // 0-59
+    int ms;      // 0-999
+} datetime_t;
+```
+
+### Functions
+
+```c
+datetime_t   datetime_now()                        // current local time
+datetime_t   datetime_localtime(time_t seconds)    // convert time_t to datetime_t
+time_t       datetime_mktime(datetime_t* dt)       // convert datetime_t to time_t
+
+datetime_t*  datetime_past  (datetime_t* dt, int days)   // subtract days (in-place)
+datetime_t*  datetime_future(datetime_t* dt, int days)   // add days (in-place)
+```
+
+### Formatting
+
+```c
+// Format: "2024-01-15 09:30:00"  (buf must be >= DATETIME_FMT_BUFLEN = 30)
+char* datetime_fmt    (datetime_t* dt, char* buf)
+
+// Format: "2024-01-15T09:30:00.123Z"
+char* datetime_fmt_iso(datetime_t* dt, char* buf)
+
+// HTTP date: "Mon, 15 Jan 2024 09:30:00 GMT"  (buf must be >= GMTIME_FMT_BUFLEN = 30)
+char* gmtime_fmt(time_t time, char* buf)
+
+// Duration: "1:23:45" (buf must be >= TIME_FMT_BUFLEN = 12)
+char* duration_fmt(int sec, char* buf)
+```
+
+### Tick / wall-clock functions
+
+```c
+// Monotonic millisecond tick — wraps at ~49 days; useful for intervals
+unsigned int       gettick_ms()
+
+// Wall clock in milliseconds and microseconds since epoch
+unsigned long long gettimeofday_ms()
+unsigned long long gettimeofday_us()
+
+// High-resolution monotonic time in microseconds
+unsigned long long gethrtime_us()
+```
+
+**Example:**
+```c
+#include "htime.h"
+
+datetime_t now = datetime_now();
+char buf[DATETIME_FMT_BUFLEN];
+printf("now = %s\n", datetime_fmt(&now, buf));
+
+uint64_t t0 = gettimeofday_ms();
+// ... do work ...
+uint64_t elapsed = gettimeofday_ms() - t0;
+printf("elapsed: %llu ms\n", elapsed);
+```
+
+### Cron scheduling
+
+```c
+// Returns the next Unix timestamp matching the given cron fields.
+// Pass -1 for "any".
+time_t cron_next_timeout(int minute, int hour, int day, int week, int month)
+```
+
+**Example — next daily job at 01:30:**
+```c
+time_t next = cron_next_timeout(30, 1, -1, -1, -1);
+```
+
+---
+
+## Thread pool (`cpputil/hthreadpool.h`)
+
+`HThreadPool` is a dynamic, task-stealing C++11 thread pool.
+
+**Header:** `cpputil/hthreadpool.h`
+
+```cpp
+class HThreadPool {
+public:
+    int min_thread_num;
+    int max_thread_num;
+    int max_idle_time;   // ms before an idle thread above min is retired
+
+    HThreadPool(int min_threads = 1,
+                int max_threads = std::thread::hardware_concurrency(),
+                int max_idle_ms = 60000);
+    ~HThreadPool();  // calls stop()
+
+    void setMinThreadNum(int n)
+    void setMaxThreadNum(int n)
+    void setMaxIdleTime(int ms)
+
+    int    start(int start_threads = 0)
+    int    stop()
+    int    pause()
+    int    resume()
+    int    wait()   // returns when all tasks are done (or pool is stopped)
+
+    int    currentThreadNum()
+    int    idleThreadNum()
+    size_t taskNum()
+    bool   isStarted()
+    bool   isStopped()
+
+    // Submit a task; returns std::future<ReturnType>
+    template<class Fn, class... Args>
+    auto commit(Fn&& fn, Args&&... args) -> std::future<decltype(fn(args...))>
+};
+```
+
+### `commit`
+
+```cpp
+template<class Fn, class... Args>
+auto commit(Fn&& fn, Args&&... args) -> std::future<decltype(fn(args...))>
+```
+
+Submits a callable and returns a `std::future`. If the pool is stopped, `start()` is called automatically.
+
+<ParamField path="fn" type="Fn&&">
+  Any callable: lambda, `std::function`, free function, or bound member function.
+</ParamField>
+
+<ParamField path="args..." type="Args&&...">
+  Arguments forwarded to `fn`.
+</ParamField>
+
+**Example:**
+```cpp
+#include "hthreadpool.h"
+
+HThreadPool pool(2, 8, 30000);  // min=2, max=8, idle=30s
+pool.start(2);
+
+auto f1 = pool.commit([]() {
+    hv_sleep(1);
+    return 42;
+});
+
+auto f2 = pool.commit([](int x, int y) { return x + y; }, 10, 20);
+
+printf("f1 = %d\n", f1.get());   // 42
+printf("f2 = %d\n", f2.get());   // 30
+
+pool.stop();
+```
+
+---
+
+## Socket utilities (`base/hsocket.h`)
+
+Low-level convenience wrappers over POSIX sockets (Windows-compatible).
+
+```c
+// Address types
+bool is_ipv4(const char* host)
+bool is_ipv6(const char* host)
+bool is_ipaddr(const char* host)
+
+int ResolveAddr(const char* host, sockaddr_u* addr)
+
+// High-level connection helpers
+int Bind   (int port, const char* host, int type)  // type: SOCK_STREAM or SOCK_DGRAM
+int Listen (int port, const char* host)             // returns listenfd
+int Connect(const char* host, int port, int nonblock)
+int ConnectNonblock(const char* host, int port)
+int ConnectTimeout (const char* host, int port, int ms)  // default 10000 ms
+
+// Socket address helpers
+const char* sockaddr_ip  (sockaddr_u* addr, char* ip, int len)
+uint16_t    sockaddr_port(sockaddr_u* addr)
+int         sockaddr_set_ipport(sockaddr_u* addr, const char* host, int port)
+const char* sockaddr_str (sockaddr_u* addr, char* buf, int len)
+
+// Socket options (inline helpers)
+int tcp_nodelay  (int sockfd, int on)
+int tcp_keepalive(int sockfd, int on, int delay)
+int so_reuseaddr (int sockfd, int on)
+int so_reuseport (int sockfd, int on)
+int so_rcvtimeo  (int sockfd, int timeout)  // timeout in ms
+int so_sndtimeo  (int sockfd, int timeout)
+int so_sndbuf    (int sockfd, int len)
+int so_rcvbuf    (int sockfd, int len)
+
+const char* socket_strerror(int err)
+```

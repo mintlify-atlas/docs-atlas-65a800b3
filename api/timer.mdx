@@ -1,0 +1,475 @@
+---
+title: "Timers"
+description: "API reference for htimer_t, hidle_t, and hsignal_t (C) plus EventLoop timer methods and global helpers (C++)."
+---
+
+libhv provides three flavours of time-based callbacks:
+
+| Kind | C type | Description |
+|------|--------|-------------|
+| Timeout / interval | `htimer_t` (`htimeout_s`) | Fire after a delay, optionally repeating. |
+| Cron / period | `htimer_t` (`hperiod_s`) | Fire at calendar-aligned times (minute, hour, …). |
+| Idle | `hidle_t` | Fire each loop iteration when no other events are pending. |
+| Signal | `hsignal_t` | Fire when an OS signal is delivered to the process. |
+
+---
+
+## Key types and constants
+
+### `TimerID`
+
+```cpp
+typedef uint64_t TimerID;
+#define INVALID_TIMER_ID  ((hv::TimerID)-1)
+```
+
+A 64-bit unique identifier for a timer managed by `EventLoop`. Composed of the thread-ID (high 32 bits) and a per-loop counter (low 32 bits).
+
+---
+
+### `TimerCallback`
+
+```cpp
+typedef std::function<void(TimerID)> TimerCallback;
+```
+
+C++ timer callback type. Receives the `TimerID` that fired.
+
+---
+
+### `htimer_cb`
+
+```c
+typedef void (*htimer_cb)(htimer_t* timer);
+```
+
+C timer callback type. Receives the raw `htimer_t*`.
+
+---
+
+### `INFINITE`
+
+```c
+#define INFINITE  ((uint32_t)-1)  // 0xFFFFFFFF
+```
+
+Pass as `repeat` to create a timer that fires indefinitely.
+
+---
+
+## C API
+
+### `htimer_add`
+
+```c
+htimer_t* htimer_add(hloop_t* loop, htimer_cb cb,
+                     uint32_t timeout_ms,
+                     uint32_t repeat);
+```
+
+Add a timer that fires `timeout_ms` milliseconds from now.
+
+<ParamField path="loop" type="hloop_t*">
+  The event loop to add the timer to.
+</ParamField>
+<ParamField path="cb" type="htimer_cb">
+  Callback invoked when the timer fires.
+</ParamField>
+<ParamField path="timeout_ms" type="uint32_t">
+  Delay in milliseconds before the first (and each subsequent) firing.
+</ParamField>
+<ParamField path="repeat" type="uint32_t">
+  Number of times to fire. `1` = one-shot. `INFINITE` = repeat forever. Defaults to `INFINITE`.
+</ParamField>
+
+**Returns** a pointer to the new timer, or `NULL` on failure.
+
+**Examples:**
+
+```c
+// One-shot after 2 seconds
+htimer_add(loop, my_cb, 2000, 1);
+
+// Repeat every 500 ms forever
+htimer_add(loop, tick_cb, 500, INFINITE);
+
+// Repeat 5 times
+htimer_add(loop, my_cb, 1000, 5);
+```
+
+---
+
+### `htimer_add_period`
+
+```c
+htimer_t* htimer_add_period(hloop_t* loop, htimer_cb cb,
+                             int8_t minute,
+                             int8_t hour,
+                             int8_t day,
+                             int8_t week,
+                             int8_t month,
+                             uint32_t repeat);
+```
+
+Add a cron-style periodic timer that fires at calendar-aligned times. A field value of `-1` means "any" (wildcard).
+
+<ParamField path="loop" type="hloop_t*">
+  The event loop.
+</ParamField>
+<ParamField path="cb" type="htimer_cb">
+  Callback to invoke.
+</ParamField>
+<ParamField path="minute" type="int8_t">
+  Minute of the hour (`0–59`). `-1` = every minute. Defaults to `0`.
+</ParamField>
+<ParamField path="hour" type="int8_t">
+  Hour of the day (`0–23`). `-1` = every hour. Defaults to `-1`.
+</ParamField>
+<ParamField path="day" type="int8_t">
+  Day of the month (`1–31`). `-1` = any day. Defaults to `-1`.
+</ParamField>
+<ParamField path="week" type="int8_t">
+  Day of the week (`0`=Sunday … `6`=Saturday). `-1` = any weekday. Defaults to `-1`.
+</ParamField>
+<ParamField path="month" type="int8_t">
+  Month (`1–12`). `-1` = every month. Defaults to `-1`.
+</ParamField>
+<ParamField path="repeat" type="uint32_t">
+  Number of times to fire. `INFINITE` = unlimited. Defaults to `INFINITE`.
+</ParamField>
+
+**Returns** a pointer to the new timer.
+
+**Cron schedule reference:**
+
+| `minute` | `hour` | `day` | `week` | `month` | Fires |
+|----------|--------|-------|--------|---------|-------|
+| `-1` | `-1` | `-1` | `-1` | `-1` | Every minute |
+| `30` | `-1` | `-1` | `-1` | `-1` | Every hour at :30 |
+| `30` | `1` | `-1` | `-1` | `-1` | Daily at 01:30 |
+| `30` | `1` | `15` | `-1` | `-1` | Monthly on the 15th at 01:30 |
+| `30` | `1` | `-1` | `5` | `-1` | Weekly on Friday at 01:30 |
+| `30` | `1` | `1` | `-1` | `10` | Yearly on Oct 1st at 01:30 |
+
+---
+
+### `htimer_del`
+
+```c
+void htimer_del(htimer_t* timer);
+```
+
+Remove and free a timer. Safe to call from within the timer callback.
+
+<ParamField path="timer" type="htimer_t*">
+  The timer to delete.
+</ParamField>
+
+---
+
+### `htimer_reset`
+
+```c
+void htimer_reset(htimer_t* timer, uint32_t timeout_ms);
+```
+
+Restart a timer. If the timer had fired all its `repeat` iterations (and thus deactivated), it is reactivated. If `timeout_ms` is `0`, the original timeout is kept.
+
+<ParamField path="timer" type="htimer_t*">
+  Timer to reset.
+</ParamField>
+<ParamField path="timeout_ms" type="uint32_t">
+  New timeout in ms. `0` retains the original timeout. Defaults to `0`.
+</ParamField>
+
+---
+
+### `hidle_add`
+
+```c
+hidle_t* hidle_add(hloop_t* loop, hidle_cb cb, uint32_t repeat);
+```
+
+Register an idle callback. `cb` is invoked at the end of each loop iteration when no I/O or timer events have fired. Use sparingly — idle callbacks run on every loop tick.
+
+<ParamField path="loop" type="hloop_t*">
+  The event loop.
+</ParamField>
+<ParamField path="cb" type="hidle_cb">
+  `typedef void (*hidle_cb)(hidle_t* idle);`
+</ParamField>
+<ParamField path="repeat" type="uint32_t">
+  Number of iterations to run. `INFINITE` = run forever. Defaults to `INFINITE`.
+</ParamField>
+
+**Returns** the new `hidle_t*`.
+
+---
+
+### `hidle_del`
+
+```c
+void hidle_del(hidle_t* idle);
+```
+
+Remove and free an idle callback.
+
+---
+
+### `hsignal_add`
+
+```c
+hsignal_t* hsignal_add(hloop_t* loop, hsignal_cb cb, int signo);
+```
+
+Register an OS signal handler. When signal `signo` is delivered to the process, `cb` is called from within the loop thread (safe for all loop operations).
+
+<ParamField path="loop" type="hloop_t*">
+  The event loop.
+</ParamField>
+<ParamField path="cb" type="hsignal_cb">
+  `typedef void (*hsignal_cb)(hsignal_t* sig);`
+</ParamField>
+<ParamField path="signo" type="int">
+  POSIX signal number (e.g. `SIGINT`, `SIGTERM`).
+</ParamField>
+
+**Returns** the new `hsignal_t*`.
+
+---
+
+### `hsignal_del`
+
+```c
+void hsignal_del(hsignal_t* sig);
+```
+
+Remove the signal handler.
+
+---
+
+## C++ API — `hv::EventLoop` timer methods
+
+These methods are members of `hv::EventLoop` (see also [Event Loop](/api/event-loop)).
+
+### `setTimer`
+
+```cpp
+TimerID setTimer(int timeout_ms, TimerCallback cb,
+                 uint32_t repeat = INFINITE,
+                 TimerID timerID = INVALID_TIMER_ID);
+```
+
+Add a timer. **Must be called from the loop thread** — use `setTimerInLoop` for thread-safe access.
+
+<ParamField path="timeout_ms" type="int">
+  Delay in milliseconds.
+</ParamField>
+<ParamField path="cb" type="TimerCallback">
+  `std::function<void(TimerID)>` invoked on each firing.
+</ParamField>
+<ParamField path="repeat" type="uint32_t">
+  How many times to fire. `INFINITE` = forever. Defaults to `INFINITE`.
+</ParamField>
+<ParamField path="timerID" type="TimerID">
+  Supply a pre-generated ID, or leave as `INVALID_TIMER_ID` to auto-generate. Defaults to `INVALID_TIMER_ID`.
+</ParamField>
+
+**Returns** the `TimerID` (auto-generated or the one supplied).
+
+---
+
+### `setTimerInLoop`
+
+```cpp
+TimerID setTimerInLoop(int timeout_ms, TimerCallback cb,
+                       uint32_t repeat = INFINITE,
+                       TimerID timerID = INVALID_TIMER_ID);
+```
+
+Thread-safe version of `setTimer`. Posts the registration via `runInLoop`. Takes the same parameters and returns the same `TimerID` type.
+
+---
+
+### `setTimeout`
+
+```cpp
+TimerID setTimeout(int timeout_ms, TimerCallback cb);
+```
+
+Thread-safe. Fire `cb` once after `timeout_ms` ms (`repeat = 1`). JavaScript-compatible naming.
+
+<ParamField path="timeout_ms" type="int">
+  Delay in milliseconds.
+</ParamField>
+<ParamField path="cb" type="TimerCallback">
+  Callback to invoke once.
+</ParamField>
+
+**Returns** the `TimerID`.
+
+---
+
+### `setInterval`
+
+```cpp
+TimerID setInterval(int interval_ms, TimerCallback cb);
+```
+
+Thread-safe. Fire `cb` every `interval_ms` ms indefinitely (`repeat = INFINITE`). JavaScript-compatible naming.
+
+<ParamField path="interval_ms" type="int">
+  Interval in milliseconds.
+</ParamField>
+<ParamField path="cb" type="TimerCallback">
+  Callback to invoke on each tick.
+</ParamField>
+
+**Returns** the `TimerID`.
+
+---
+
+### `killTimer`
+
+```cpp
+void killTimer(TimerID timerID);
+```
+
+Thread-safe. Cancel and remove the timer identified by `timerID`. No-op if the ID is unknown.
+
+<ParamField path="timerID" type="TimerID">
+  ID returned by `setTimer` / `setTimeout` / `setInterval`.
+</ParamField>
+
+---
+
+### `resetTimer`
+
+```cpp
+void resetTimer(TimerID timerID, int timeout_ms = 0);
+```
+
+Thread-safe. Restart a timer. If the timer has already fired all its repeats, it is reactivated.
+
+<ParamField path="timerID" type="TimerID">
+  The timer to reset.
+</ParamField>
+<ParamField path="timeout_ms" type="int">
+  New delay. `0` retains the original timeout. Defaults to `0`.
+</ParamField>
+
+---
+
+## Global free functions (`hv` namespace)
+
+These operate on the `EventLoop` of the **current thread** (retrieved via thread-local storage). Must be called from a thread running an `EventLoop`.
+
+```cpp
+namespace hv {
+
+// Add a timer on the current thread's EventLoop
+TimerID setTimer(int timeout_ms, TimerCallback cb,
+                 uint32_t repeat = INFINITE);
+
+// One-shot
+TimerID setTimeout(int timeout_ms, TimerCallback cb);
+
+// Repeating forever
+TimerID setInterval(int interval_ms, TimerCallback cb);
+
+// Cancel
+void killTimer(TimerID timerID);
+
+// Restart
+void resetTimer(TimerID timerID, int timeout_ms);
+
+} // namespace hv
+```
+
+---
+
+## Complete examples
+
+<CodeGroup>
+```c C — one-shot and repeating timers
+#include "hloop.h"
+#include <stdio.h>
+
+static void on_tick(htimer_t* timer) {
+    printf("tick\n");
+}
+
+static void on_quit(htimer_t* timer) {
+    printf("stopping loop\n");
+    hloop_stop(hevent_loop(timer));
+}
+
+int main(void) {
+    hloop_t* loop = hloop_new(HLOOP_FLAG_AUTO_FREE);
+
+    // Tick every 500 ms, indefinitely
+    htimer_add(loop, on_tick, 500, INFINITE);
+
+    // Stop after 3 seconds
+    htimer_add(loop, on_quit, 3000, 1);
+
+    hloop_run(loop);
+    return 0;
+}
+```
+
+```cpp C++ — EventLoop timer methods
+#include "EventLoop.h"
+#include "EventLoopThread.h"
+#include <iostream>
+
+int main() {
+    auto loop = std::make_shared<hv::EventLoop>();
+    hv::EventLoopThread t(loop);
+    t.start();
+
+    // Tick every second
+    hv::TimerID tickID = loop->setInterval(1000, [](hv::TimerID) {
+        std::cout << "tick\n";
+    });
+
+    // Stop the tick after 5 seconds
+    loop->setTimeout(5000, [&](hv::TimerID) {
+        loop->killTimer(tickID);
+        std::cout << "timer stopped\n";
+    });
+
+    t.stop(true);
+    return 0;
+}
+```
+
+```cpp C++ — global helpers inside a loop thread
+#include "EventLoop.h"
+
+void setup() {
+    // Must be called from within the loop thread
+    hv::setInterval(1000, [](hv::TimerID id) {
+        static int count = 0;
+        if (++count >= 3) {
+            hv::killTimer(id);
+        }
+    });
+}
+```
+</CodeGroup>
+
+---
+
+## Cron example
+
+```c
+// Fire every weekday (Mon–Fri) at 09:00
+htimer_add_period(loop, work_reminder_cb,
+    /* min */ 0,
+    /* hour */ 9,
+    /* day */ -1,
+    /* week: 1=Mon … 5=Fri — call once per desired day */ -1,
+    /* month */ -1,
+    INFINITE);
+```

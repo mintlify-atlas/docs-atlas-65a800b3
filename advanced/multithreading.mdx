@@ -1,0 +1,325 @@
+---
+title: Multi-threading
+description: Patterns for multi-threaded network I/O in libhv — thread pools, load balancing, and thread-safe channel operations.
+---
+
+libhv is built around non-blocking event loops. Each event loop runs in a single thread and owns a set of I/O handles. The safe rule is: **only the thread that owns an event loop may call I/O functions on handles managed by that loop**. For everything else, libhv provides `runInLoop`, `queueInLoop`, and `postEvent`.
+
+---
+
+## EventLoopThread
+
+`EventLoopThread` wraps a single `EventLoop` in its own `std::thread`. It starts the loop in the background and exposes the loop pointer for dispatching work.
+
+```cpp
+#include "EventLoopThread.h"
+using namespace hv;
+
+EventLoopThread loop_thread;
+loop_thread.start(/*wait_until_started=*/true);
+
+// Schedule work from any thread
+EventLoopPtr loop = loop_thread.loop();
+loop->runInLoop([]() {
+    printf("running inside the event loop thread\n");
+});
+
+loop_thread.stop(/*wait_until_stopped=*/true);
+loop_thread.join();
+```
+
+---
+
+## EventLoopThreadPool
+
+`EventLoopThreadPool` manages a pool of `EventLoopThread` objects and distributes work across them.
+
+```cpp
+#include "EventLoopThreadPool.h"
+using namespace hv;
+
+// Default: one thread per hardware CPU core
+EventLoopThreadPool pool(4);
+pool.start(/*wait_until_started=*/true);
+
+// Round-robin dispatch of connections
+EventLoopPtr loop = pool.nextLoop(LB_RoundRobin);
+loop->runInLoop([]() { /* ... */ });
+
+pool.stop();
+pool.join();
+```
+
+### Load-balancing strategies
+
+Pass a `load_balance_e` value to `nextLoop()`:
+
+| Strategy | Enum | Description |
+|---|---|---|
+| Round-robin | `LB_RoundRobin` | Cycles through all loops in order |
+| Random | `LB_Random` | Picks a loop at random |
+| Least connections | `LB_LeastConnections` | Routes to the loop with the fewest active connections |
+
+```cpp
+// Pick the least-loaded loop for a new connection
+EventLoopPtr loop = pool.nextLoop(LB_LeastConnections);
+```
+
+<Note>
+`LB_IpHash` and `LB_UrlHash` are defined in the enum but not yet implemented in `EventLoopThreadPool::nextLoop`. Use `LB_RoundRobin` or `LB_LeastConnections` for now.
+</Note>
+
+---
+
+## setThreadNum on servers
+
+`TcpServer`, `UdpServer`, and `HttpServer` all support multi-threaded I/O with a single method call:
+
+```cpp
+#include "TcpServer.h"
+using namespace hv;
+
+TcpServer srv;
+srv.setThreadNum(4);     // 4 I/O threads
+srv.onConnection = [](const SocketChannelPtr& channel) { /* ... */ };
+srv.onMessage    = [](const SocketChannelPtr& channel, Buffer* buf) {
+    channel->write(buf->data(), buf->size()); // echo
+};
+srv.start("0.0.0.0", 1234);
+```
+
+For HTTP:
+
+```cpp
+HttpServer server;
+server.setThreadNum(4);
+server.run(":8080");
+```
+
+<Note>
+`setThreadNum` spins up an `EventLoopThreadPool` internally. The `onConnection`, `onMessage`, and `onClose` callbacks may be called from any of the worker threads, so shared state accessed inside them must be protected.
+</Note>
+
+---
+
+## Thread-safe operations
+
+### runInLoop
+
+`runInLoop` executes a functor in the target event loop thread. If the caller **is already** in that thread, the functor runs immediately and synchronously. Otherwise it is enqueued.
+
+```cpp
+loop->runInLoop([channel]() {
+    // safe to call I/O methods here
+    channel->write("hello", 5);
+});
+```
+
+### queueInLoop
+
+`queueInLoop` always enqueues the functor, even when called from the loop's own thread. Use this when you want deferred execution:
+
+```cpp
+loop->queueInLoop([]() {
+    printf("this runs after the current callback returns\n");
+});
+```
+
+### postEvent
+
+`postEvent` is the lowest-level primitive. It posts a custom `hevent_t` into a running loop from outside. This is how `queueInLoop` is implemented:
+
+```cpp
+loop->postEvent([](Event* ev) {
+    printf("custom event fired\n");
+});
+```
+
+In plain C:
+
+```c
+hevent_t ev;
+memset(&ev, 0, sizeof(ev));
+ev.loop     = worker_loop;
+ev.cb       = new_conn_event;
+ev.userdata = io;
+hloop_post_event(worker_loop, &ev);
+```
+
+<Note>
+`channel->write()` (and `WebSocketChannel::send()`) are **thread-safe** — they acquire an internal mutex before queuing data. You can call `write()` from any thread without wrapping it in `runInLoop`. Reading from or closing a channel still requires executing on the owning loop.
+</Note>
+
+---
+
+## Multi-acceptor pattern (threads)
+
+Multiple threads share a single pre-bound listen socket. Each thread creates its own event loop and calls `hio_accept` on the shared fd. The kernel delivers each new connection to exactly one thread (`SO_REUSEPORT` is implicit when the OS supports it).
+
+From [`examples/multi-thread/multi-acceptor-threads.c`](https://github.com/ithewei/libhv/blob/master/examples/multi-thread/multi-acceptor-threads.c):
+
+```c
+#include "hloop.h"
+#include "hsocket.h"
+#include "hthread.h"
+
+static int port       = 1234;
+static int thread_num = 4;
+
+static void on_recv(hio_t* io, void* buf, int readbytes) {
+    hio_write(io, buf, readbytes); // echo
+}
+
+static void on_accept(hio_t* io) {
+    hio_setcb_read(io, on_recv);
+    hio_read(io);
+}
+
+static HTHREAD_ROUTINE(loop_thread) {
+    int sockfd = (int)(intptr_t)(userdata);
+    hloop_t* loop = hloop_new(HLOOP_FLAG_AUTO_FREE);
+    hio_t* io = hio_get(loop, sockfd);
+    hio_setcb_accept(io, on_accept);
+    hio_accept(io);
+    hloop_run(loop);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    port = atoi(argv[1]);
+    int sockfd = Listen(port, "0.0.0.0");
+
+    for (int i = 0; i < thread_num; ++i) {
+        hthread_create(loop_thread, (void*)(intptr_t)sockfd);
+    }
+    while(1) hv_sleep(1);
+    return 0;
+}
+```
+
+---
+
+## One-acceptor / multi-worker pattern
+
+A single acceptor thread accepts connections and posts them to worker loops via `hloop_post_event`. Each worker loop handles I/O for its own connections.
+
+From [`examples/multi-thread/one-acceptor-multi-workers.c`](https://github.com/ithewei/libhv/blob/master/examples/multi-thread/one-acceptor-multi-workers.c):
+
+```c
+static hloop_t*  accept_loop  = NULL;
+static hloop_t** worker_loops = NULL;
+static int       thread_num   = 4;
+
+static hloop_t* get_next_loop() {
+    static int s_cur_index = 0;
+    if (++s_cur_index >= thread_num) s_cur_index = 0;
+    return worker_loops[s_cur_index % thread_num];
+}
+
+// Called in new_conn_event on the worker loop
+static void new_conn_event(hevent_t* ev) {
+    hloop_t* loop = ev->loop;
+    hio_t* io = (hio_t*)hevent_userdata(ev);
+    hio_attach(loop, io);      // migrate io to this loop
+    hio_setcb_read(io, on_recv);
+    hio_read(io);
+}
+
+static void on_accept(hio_t* io) {
+    hio_detach(io);            // detach from acceptor loop
+
+    hloop_t* worker_loop = get_next_loop();
+    hevent_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.loop     = worker_loop;
+    ev.cb       = new_conn_event;
+    ev.userdata = io;
+    hloop_post_event(worker_loop, &ev);   // cross-thread post
+}
+```
+
+---
+
+## Multi-acceptor pattern (processes)
+
+Identical to the multi-thread pattern but using `hproc_spawn` to fork child processes instead of threads. Each process gets its own memory space.
+
+From [`examples/multi-thread/multi-acceptor-processes.c`](https://github.com/ithewei/libhv/blob/master/examples/multi-thread/multi-acceptor-processes.c):
+
+```c
+#include "hproc.h"
+
+static int process_num = 4;
+
+static void loop_proc(void* userdata) {
+    int sockfd = (int)(intptr_t)(userdata);
+    hloop_t* loop = hloop_new(HLOOP_FLAG_AUTO_FREE);
+    hio_t* io = hio_get(loop, sockfd);
+    hio_setcb_accept(io, on_accept);
+    hio_accept(io);
+    hloop_run(loop);
+}
+
+int main(int argc, char** argv) {
+    int sockfd = Listen(atoi(argv[1]), "0.0.0.0");
+
+    proc_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.proc          = loop_proc;
+    ctx.proc_userdata = (void*)(intptr_t)sockfd;
+    for (int i = 0; i < process_num; ++i) {
+        hproc_spawn(&ctx);
+    }
+    while(1) hv_sleep(1);
+    return 0;
+}
+```
+
+---
+
+## Using EventLoopThreadPool in a benchmark client
+
+From [`echo-servers/pingpong_client.cpp`](https://github.com/ithewei/libhv/blob/master/echo-servers/pingpong_client.cpp):
+
+```cpp
+#include "EventLoopThreadPool.h"
+using namespace hv;
+
+EventLoopThreadPool pool(/*threads=*/4);
+pool.start(/*wait=*/true);
+
+// Spread 1000 connections across the pool
+for (int i = 0; i < 1000; ++i) {
+    EventLoopPtr loop = pool.nextLoop();
+    loop->runInLoop(std::bind(start_connect, loop->loop()));
+}
+
+// Stop all loops after 10 seconds
+pool.loop()->setTimeout(10000, [&pool](TimerID) {
+    pool.stop(false);
+});
+
+pool.join();
+```
+
+---
+
+## Avoiding data races
+
+<AccordionGroup>
+  <Accordion title="Accessing shared state from callbacks">
+    Callbacks on different connections may run on different worker threads. Protect shared data with a mutex or, better, pin all access to a single designated event loop using `runInLoop`.
+  </Accordion>
+  <Accordion title="Closing a channel from another thread">
+    Do not call `channel->close()` directly from a thread that does not own the channel's loop. Instead:
+
+    ```cpp
+    channel->loop()->runInLoop([channel]() {
+        channel->close();
+    });
+    ```
+  </Accordion>
+  <Accordion title="Timers and channels">
+    Timers (`setInterval`, `setTimeout`) are always created on the event loop that is current when the call is made. Create them inside `onConnection` or an explicit `runInLoop` call to ensure they land on the right loop.
+  </Accordion>
+</AccordionGroup>

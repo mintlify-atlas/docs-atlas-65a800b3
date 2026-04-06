@@ -1,0 +1,365 @@
+---
+title: 'SSL/TLS'
+description: 'Enable encrypted connections in libhv using OpenSSL, GnuTLS, or mbedTLS.'
+keywords: ['ssl', 'tls', 'openssl', 'gnutls', 'mbedtls', 'https', 'hssl', 'certificates']
+---
+
+libhv provides a unified SSL/TLS abstraction layer (`hssl`) that works with multiple backends. The same API works whether you are securing a raw TCP server, an HTTP server, or an MQTT client.
+
+<Note>
+SSL/TLS support requires building libhv with a TLS backend. Without one of the build flags below, libhv compiles to a no-op SSL layer (`nossl`) on Linux, and falls back to the platform TLS on macOS (Apple TLS) and Windows (WinTLS). Verify the active backend at runtime with `hssl_backend()`.
+</Note>
+
+## Build with TLS support
+
+Choose one backend and pass the corresponding flag at build time.
+
+<CodeGroup>
+
+```bash CMake
+cmake -B build -DWITH_OPENSSL=ON
+cmake --build build
+```
+
+```bash CMake (GnuTLS)
+cmake -B build -DWITH_GNUTLS=ON
+cmake --build build
+```
+
+```bash CMake (mbedTLS)
+cmake -B build -DWITH_MBEDTLS=ON
+cmake --build build
+```
+
+```bash configure + make
+./configure --with-openssl && make
+```
+
+```bash configure + make (GnuTLS)
+./configure --with-gnutls && make
+```
+
+```bash configure + make (mbedTLS)
+./configure --with-mbedtls && make
+```
+
+</CodeGroup>
+
+You can confirm which backend is active at runtime:
+
+```cpp
+#include "hssl.h"
+
+printf("SSL backend: %s\n", hssl_backend());
+// Prints one of: openssl, gnutls, mbedtls, wintls, appletls, nossl
+```
+
+## SSL context: `hssl_ctx_opt_t` and `hssl_ctx_new`
+
+All SSL configuration passes through `hssl_ctx_opt_t`, defined in `ssl/hssl.h`:
+
+```c
+typedef struct {
+    const char* crt_file;    // PEM certificate file (server or client)
+    const char* key_file;    // PEM private key file
+    const char* ca_file;     // CA certificate for peer verification
+    const char* ca_path;     // Directory of CA certificates
+    short       verify_peer; // 0 = no verification, 1 = verify peer
+    short       endpoint;    // HSSL_SERVER or HSSL_CLIENT
+} hssl_ctx_opt_t;
+```
+
+Create and destroy an SSL context manually when you need to share it across multiple servers or clients:
+
+```c
+#include "hssl.h"
+
+hssl_ctx_opt_t opt;
+memset(&opt, 0, sizeof(opt));
+opt.crt_file    = "cert/server.crt";
+opt.key_file    = "cert/server.key";
+opt.endpoint    = HSSL_SERVER;
+// opt.ca_file  = "cert/cacert.pem"; // enable mutual TLS
+// opt.verify_peer = 1;              // require client certificate
+
+hssl_ctx_t ssl_ctx = hssl_ctx_new(&opt);
+if (ssl_ctx == NULL) {
+    fprintf(stderr, "hssl_ctx_new failed\n");
+    return -1;
+}
+
+// ... use ssl_ctx ...
+
+hssl_ctx_free(ssl_ctx);
+```
+
+## Test certificates
+
+libhv ships self-signed test certificates in the `cert/` directory:
+
+| File | Description |
+|---|---|
+| `cert/server.crt` | Self-signed server certificate (PEM) |
+| `cert/server.key` | Server private key (PEM, 2048-bit RSA) |
+| `cert/cacert.pem` | CA certificate for client verification |
+
+These certificates are for **development and testing only**. Generate new ones with the included script:
+
+```bash
+cd cert/
+bash gen.sh
+# Equivalent to:
+# openssl genrsa -out server.key 2048
+# openssl req -new -x509 -key server.key -out server.crt -days 3650
+```
+
+<Warning>
+Do not use the bundled test certificates in production. They are self-signed, shared publicly, and not trusted by any browser or OS certificate store.
+</Warning>
+
+## Enabling TLS on an HTTP server
+
+<Steps>
+
+<Step title="Configure hssl_ctx_opt_t">
+Fill in the certificate and key paths, and set the endpoint to `HSSL_SERVER`:
+
+```cpp
+hssl_ctx_opt_t param;
+memset(&param, 0, sizeof(param));
+param.crt_file = "cert/server.crt";
+param.key_file = "cert/server.key";
+param.endpoint = HSSL_SERVER;
+```
+</Step>
+
+<Step title="Call newSslCtx on the HttpServer">
+`HttpServer::newSslCtx` calls `hssl_ctx_new` internally and frees the context when the server stops:
+
+```cpp
+#include "HttpServer.h"
+using namespace hv;
+
+HttpService router;
+router.GET("/ping", [](HttpRequest* req, HttpResponse* resp) {
+    return resp->String("pong");
+});
+
+HttpServer server(&router);
+server.port       = 8080;  // plain HTTP
+server.https_port = 8443;  // HTTPS
+
+hssl_ctx_opt_t param;
+memset(&param, 0, sizeof(param));
+param.crt_file = "cert/server.crt";
+param.key_file = "cert/server.key";
+param.endpoint = HSSL_SERVER;
+if (server.newSslCtx(&param) != 0) {
+    fprintf(stderr, "new SSL_CTX failed!\n");
+    return -1;
+}
+
+server.run(); // blocks; use server.start() for non-blocking
+```
+</Step>
+
+<Step title="Test with curl">
+```bash
+# Plain HTTP
+curl http://127.0.0.1:8080/ping
+
+# HTTPS (skip certificate verification for self-signed cert)
+curl https://127.0.0.1:8443/ping --insecure
+```
+</Step>
+
+</Steps>
+
+You can also set an externally created context with `setSslCtx`:
+
+```cpp
+hssl_ctx_t ctx = hssl_ctx_new(&param);
+server.setSslCtx(ctx);
+// ctx is NOT freed by the server when you set it this way
+```
+
+## Enabling TLS on a TCP server
+
+`TcpServer` (in `evpp/TcpServer.h`) exposes `withTLS` to add encryption to any raw TCP server:
+
+```cpp
+#include "TcpServer.h"
+using namespace hv;
+
+TcpServer srv;
+int listenfd = srv.createsocket(9000);
+if (listenfd < 0) return -1;
+
+// Enable TLS
+hssl_ctx_opt_t opt;
+memset(&opt, 0, sizeof(opt));
+opt.crt_file = "cert/server.crt";
+opt.key_file = "cert/server.key";
+// endpoint is set to HSSL_SERVER automatically by withTLS
+srv.withTLS(&opt);
+
+srv.onConnection = [](const SocketChannelPtr& channel) {
+    if (channel->isConnected()) {
+        printf("client connected: %s\n", channel->peeraddr());
+    } else {
+        printf("client disconnected\n");
+    }
+};
+
+srv.onMessage = [](const SocketChannelPtr& channel, Buffer* buf) {
+    channel->write(buf); // echo back over TLS
+};
+
+srv.start();
+```
+
+Call `withTLS()` with no arguments to enable TLS using the global SSL context (`g_ssl_ctx`):
+
+```cpp
+hssl_ctx_init(&param); // initialise g_ssl_ctx once
+srv.withTLS();         // use g_ssl_ctx
+```
+
+## SSL client: enabling TLS and setting SNI
+
+### HTTPS with `requests` or `HttpClient`
+
+HTTPS is enabled automatically when the URL scheme is `https://`. Build libhv with a TLS backend first.
+
+```cpp
+#include "requests.h"
+
+// Automatic HTTPS — no extra setup needed
+auto resp = requests::get("https://example.com/");
+if (resp) {
+    printf("%d\n", resp->status_code);
+}
+```
+
+### Custom SSL context on `HttpClient`
+
+Use `newSslCtx` to configure client certificates or a custom CA for mutual TLS:
+
+```cpp
+#include "HttpClient.h"
+using namespace hv;
+
+HttpClient cli;
+
+hssl_ctx_opt_t opt;
+memset(&opt, 0, sizeof(opt));
+opt.ca_file     = "cert/cacert.pem"; // verify server cert against this CA
+opt.verify_peer = 1;
+opt.endpoint    = HSSL_CLIENT;
+cli.newSslCtx(&opt);
+
+HttpRequest req;
+req.method = HTTP_GET;
+req.url    = "https://127.0.0.1:8443/ping";
+HttpResponse resp;
+int ret = cli.send(&req, &resp);
+```
+
+### Setting SNI (Server Name Indication)
+
+When connecting to virtual-hosted HTTPS servers, set the SNI hostname on the raw `hssl_t` handle via `hssl_set_sni_hostname`:
+
+```c
+#include "hssl.h"
+
+hssl_t ssl = hssl_new(ssl_ctx, fd);
+hssl_set_sni_hostname(ssl, "www.example.com");
+hssl_connect(ssl);
+```
+
+libhv's HTTP client sets SNI automatically from the `Host` header when it constructs the TLS connection, so you rarely need to call this directly.
+
+## Mutual TLS (mTLS)
+
+To require clients to present a certificate, set `verify_peer = 1` on the server context and supply a CA file:
+
+```cpp
+hssl_ctx_opt_t param;
+memset(&param, 0, sizeof(param));
+param.crt_file    = "cert/server.crt";
+param.key_file    = "cert/server.key";
+param.ca_file     = "cert/cacert.pem"; // CA that signed the client cert
+param.verify_peer = 1;                 // reject clients without a valid cert
+param.endpoint    = HSSL_SERVER;
+
+server.newSslCtx(&param);
+```
+
+The client must then be configured with its own certificate and key:
+
+```cpp
+hssl_ctx_opt_t client_opt;
+memset(&client_opt, 0, sizeof(client_opt));
+client_opt.crt_file    = "cert/client.crt";
+client_opt.key_file    = "cert/client.key";
+client_opt.ca_file     = "cert/cacert.pem";
+client_opt.verify_peer = 1;
+client_opt.endpoint    = HSSL_CLIENT;
+cli.newSslCtx(&client_opt);
+```
+
+## MQTT over TLS (MQTTS)
+
+Pass `ssl = 1` to `MqttClient::connect` and build with a TLS backend:
+
+```bash
+./configure --with-mqtt --with-openssl && make clean && make
+```
+
+```cpp
+#include "mqtt_client.h"
+using namespace hv;
+
+MqttClient cli;
+
+cli.onConnect = [](MqttClient* cli) {
+    cli->subscribe("test/topic");
+    cli->publish("test/topic", "hello over TLS");
+};
+
+cli.onMessage = [](MqttClient* cli, mqtt_message_t* msg) {
+    printf("payload: %.*s\n", msg->payload_len, msg->payload);
+};
+
+// Third argument: ssl = 1 enables MQTTS (port 8883 by convention)
+cli.connect("broker.example.com", 8883, /*ssl=*/1);
+cli.run();
+```
+
+## ALPN (OpenSSL only)
+
+When using HTTP/2 or other protocols that negotiate over TLS, set the ALPN protocol list on the server context:
+
+```cpp
+#ifdef WITH_OPENSSL
+#include "hssl.h"
+
+// Wire format: length-prefixed strings, e.g. "\x02h2\x08http/1.1"
+const unsigned char protos[] = "\x02h2\x08http/1.1";
+hssl_ctx_set_alpn_protos(ssl_ctx, protos, sizeof(protos) - 1);
+#endif
+```
+
+## Runtime check
+
+Always guard SSL-only code paths with the `HV_WITH_SSL` macro or the `hssl_backend()` function:
+
+```c
+#include "hssl.h"
+
+if (HV_WITH_SSL) {
+    printf("TLS available (%s)\n", hssl_backend());
+} else {
+    printf("TLS not compiled in\n");
+}
+```

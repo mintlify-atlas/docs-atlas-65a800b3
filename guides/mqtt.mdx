@@ -1,0 +1,373 @@
+---
+title: MQTT
+description: Connect, publish, subscribe, and handle reconnection with the libhv MQTT client in C and C++.
+---
+
+libhv ships a lightweight MQTT 3.1/3.1.1 client built on its event loop. It supports QoS 0/1/2, TLS, will messages, authentication, and automatic reconnection. Both a C API (`mqtt_client_t`) and a C++ wrapper (`hv::MqttClient`) are provided.
+
+<Note>
+MQTT support is not compiled by default. Enable it at build time with `WITH_MQTT=yes` (Makefile) or `-DWITH_MQTT=ON` (CMake).
+</Note>
+
+## C API
+
+### Lifecycle
+
+```c
+// workflow:
+// mqtt_client_new -> mqtt_client_xxx -> mqtt_client_run
+// mqtt_client_set_xxx ->
+// mqtt_client_connect ->
+// on_connack -> subscribe / publish ->
+// on_message -> handle / disconnect ->
+// mqtt_client_stop -> mqtt_client_free
+
+mqtt_client_t* cli = mqtt_client_new(NULL); // NULL = create a new hloop internally
+mqtt_client_connect(cli, "broker.example.com", DEFAULT_MQTT_PORT, 0 /*ssl*/);
+mqtt_client_run(cli);    // blocks until mqtt_client_stop() is called
+mqtt_client_free(cli);
+```
+
+### Client identity
+
+```c
+char client_id[64];
+snprintf(client_id, sizeof(client_id), "my_client_%ld", hv_getpid());
+mqtt_client_set_id(cli, client_id);
+```
+
+### Authentication
+
+```c
+mqtt_client_set_auth(cli, "username", "password");
+```
+
+### Will message
+
+```c
+mqtt_message_t will;
+memset(&will, 0, sizeof(will));
+will.topic   = "sensors/status";
+will.payload = "offline";
+mqtt_client_set_will(cli, &will);
+```
+
+The will is delivered by the broker if the client disconnects unexpectedly.
+
+### Single callback for all events
+
+```c
+void on_mqtt(mqtt_client_t* cli, int type) {
+    switch (type) {
+    case MQTT_TYPE_CONNECT:
+        printf("connected!\n");
+        break;
+    case MQTT_TYPE_CONNACK:
+        // safe to subscribe/publish here
+        mqtt_client_subscribe(cli, "test/topic", 0 /*qos*/);
+        break;
+    case MQTT_TYPE_PUBLISH:
+        // cli->message holds the incoming message
+        printf("topic: %.*s\n",    cli->message.topic_len,   cli->message.topic);
+        printf("payload: %.*s\n",  cli->message.payload_len, cli->message.payload);
+        break;
+    case MQTT_TYPE_DISCONNECT:
+        printf("disconnected!\n");
+        mqtt_client_stop(cli);
+        break;
+    default:
+        break;
+    }
+}
+
+mqtt_client_set_callback(cli, on_mqtt);
+```
+
+### Publishing
+
+```c
+mqtt_message_t msg;
+memset(&msg, 0, sizeof(msg));
+msg.topic       = "sensors/temp";
+msg.topic_len   = strlen(msg.topic);
+msg.payload     = "23.5";
+msg.payload_len = strlen(msg.payload);
+msg.qos         = 1;   // at-least-once delivery
+msg.retain      = 0;
+
+int mid = mqtt_client_publish(cli, &msg);
+// For QoS 1: wait for MQTT_TYPE_PUBACK (mid matches cli->mid)
+// For QoS 2: wait for MQTT_TYPE_PUBREC, then MQTT_TYPE_PUBCOMP
+```
+
+### Subscribing and unsubscribing
+
+```c
+// In on_connack:
+int mid = mqtt_client_subscribe(cli, "sensors/#", 0 /*qos*/);
+// Wait for MQTT_TYPE_SUBACK
+
+mqtt_client_unsubscribe(cli, "sensors/old");
+```
+
+### Automatic reconnect (C)
+
+```c
+reconn_setting_t reconn;
+reconn_setting_init(&reconn);
+reconn.min_delay    = 1000;    // 1 s
+reconn.max_delay    = 10000;   // 10 s
+reconn.delay_policy = 2;       // exponential: 1, 2, 4, 8, 10, 10 ...
+mqtt_client_set_reconnect(cli, &reconn);
+```
+
+Check the current reconnect state inside the callback:
+
+```c
+case MQTT_TYPE_CONNECT:
+    if (cli->reconn_setting && cli->reconn_setting->cur_retry_cnt > 0) {
+        printf("reconnect cnt=%d delay=%d\n",
+               cli->reconn_setting->cur_retry_cnt,
+               cli->reconn_setting->cur_delay);
+    }
+    break;
+```
+
+### MQTT over TLS (MQTTS)
+
+Build with OpenSSL:
+
+```bash
+./configure --with-mqtt --with-openssl && make clean && make
+```
+
+Then connect with `ssl=1`:
+
+```c
+mqtt_client_connect(cli, "broker.example.com", 8883, 1 /*ssl*/);
+```
+
+For mutual TLS, create a custom SSL context:
+
+```c
+hssl_ctx_opt_t opt;
+memset(&opt, 0, sizeof(opt));
+opt.crt_file = "client.crt";
+opt.key_file = "client.key";
+opt.ca_file  = "ca.crt";
+opt.endpoint = HSSL_CLIENT;
+mqtt_client_new_ssl_ctx(cli, &opt);
+```
+
+### Complete publish example
+
+From [`examples/mqtt/mqtt_pub.c`](https://github.com/ithewei/libhv/blob/master/examples/mqtt/mqtt_pub.c):
+
+```c
+#include "hv.h"
+#include "mqtt_client.h"
+
+static void on_mqtt(mqtt_client_t* cli, int type) {
+    switch(type) {
+    case MQTT_TYPE_CONNACK:
+    {
+        mqtt_message_t* msg = (mqtt_message_t*)mqtt_client_get_userdata(cli);
+        int mid = mqtt_client_publish(cli, msg);
+        printf("publish mid=%d\n", mid);
+        if (msg->qos == 0) mqtt_client_disconnect(cli);
+    }
+        break;
+    case MQTT_TYPE_PUBACK: /* qos = 1 */
+        mqtt_client_disconnect(cli);
+        break;
+    case MQTT_TYPE_DISCONNECT:
+        mqtt_client_stop(cli);
+        break;
+    default:
+        break;
+    }
+}
+
+int main(int argc, char** argv) {
+    const char* host    = argv[1];
+    int         port    = atoi(argv[2]);
+    const char* topic   = argv[3];
+    const char* payload = argv[4];
+
+    mqtt_client_t* cli = mqtt_client_new(NULL);
+    cli->keepalive = 10;
+    mqtt_client_set_id(cli, "mqtt_pub_demo");
+
+    mqtt_message_t* msg = NULL;
+    HV_ALLOC_SIZEOF(msg);
+    msg->topic       = topic;
+    msg->topic_len   = strlen(topic);
+    msg->payload     = payload;
+    msg->payload_len = strlen(payload);
+    msg->qos         = 1;
+    mqtt_client_set_userdata(cli, msg);
+    mqtt_client_set_callback(cli, on_mqtt);
+
+    mqtt_client_connect(cli, host, port, 0);
+    mqtt_client_run(cli);
+    mqtt_client_free(cli);
+    return 0;
+}
+```
+
+---
+
+## C++ API (`hv::MqttClient`)
+
+The `MqttClient` class wraps `mqtt_client_t` and replaces the single integer-type callback with three typed lambdas:
+
+```cpp
+namespace hv {
+
+class MqttClient {
+public:
+    // Typed callbacks
+    std::function<void(MqttClient*)>                onConnect;
+    std::function<void(MqttClient*)>                onClose;
+    std::function<void(MqttClient*, mqtt_message_t*)> onMessage;
+
+    void setID(const char* id);
+    void setAuth(const char* username, const char* password);
+    void setWill(mqtt_message_t* will);
+    void setPingInterval(int sec);
+    void setReconnect(reconn_setting_t* reconn);
+    void setConnectTimeout(int ms);
+
+    int connect(const char* host, int port = DEFAULT_MQTT_PORT, int ssl = 0);
+    int disconnect();
+    bool isConnected();
+
+    // Publish with optional per-message ack callback (QoS > 0)
+    int publish(const std::string& topic, const std::string& payload,
+                int qos = 0, int retain = 0, MqttCallback ack_cb = NULL);
+
+    int subscribe(const char* topic, int qos = 0, MqttCallback ack_cb = NULL);
+    int unsubscribe(const char* topic, MqttCallback ack_cb = NULL);
+
+    void run();   // blocks
+    void stop();
+};
+
+}
+```
+
+### Complete C++ example
+
+From [`examples/mqtt/mqtt_client_test.cpp`](https://github.com/ithewei/libhv/blob/master/examples/mqtt/mqtt_client_test.cpp):
+
+```cpp
+#include "mqtt_client.h"
+using namespace hv;
+
+int main(int argc, char** argv) {
+    const char* host    = argv[1];
+    int         port    = atoi(argv[2]);
+    const char* topic   = argv[3];
+    const char* payload = argv[4];
+
+    MqttClient cli;
+
+    cli.onConnect = [topic, payload](MqttClient* cli) {
+        printf("connected!\n");
+        cli->subscribe(topic);
+        cli->publish(topic, payload);
+    };
+
+    cli.onMessage = [](MqttClient* cli, mqtt_message_t* msg) {
+        printf("topic:   %.*s\n", msg->topic_len,   msg->topic);
+        printf("payload: %.*s\n", msg->payload_len, msg->payload);
+        cli->disconnect();
+        cli->stop();
+    };
+
+    cli.onClose = [](MqttClient* cli) {
+        printf("disconnected!\n");
+    };
+
+    reconn_setting_t reconn;
+    reconn_setting_init(&reconn);
+    reconn.min_delay    = 1000;
+    reconn.max_delay    = 10000;
+    reconn.delay_policy = 2;
+    cli.setReconnect(&reconn);
+
+    cli.setPingInterval(10); // keepalive = 10 s
+    cli.connect(host, port);
+    cli.run();
+    return 0;
+}
+```
+
+### Publish with QoS acknowledgement callback
+
+The C++ API allows attaching an `ack_cb` that fires when QoS 1 (PUBACK) or QoS 2 (PUBCOMP) delivery is confirmed:
+
+```cpp
+cli.onConnect = [topic, payload](MqttClient* cli) {
+    cli->subscribe(topic, /*qos=*/1, [topic, payload](MqttClient* cli) {
+        printf("subscribe confirmed!\n");
+        cli->publish(topic, payload, /*qos=*/1, /*retain=*/0, [](MqttClient* cli) {
+            printf("publish confirmed!\n");
+        });
+    });
+};
+```
+
+---
+
+## QoS levels
+
+| QoS | Guarantee | Protocol exchange |
+|---|---|---|
+| **0** | At most once (fire-and-forget) | PUBLISH only |
+| **1** | At least once | PUBLISH → PUBACK |
+| **2** | Exactly once | PUBLISH → PUBREC → PUBREL → PUBCOMP |
+
+## MQTT protocol versions
+
+| Constant | Value | Version |
+|---|---|---|
+| `MQTT_PROTOCOL_V31` | 3 | MQTT 3.1 |
+| `MQTT_PROTOCOL_V311` | 4 | MQTT 3.1.1 (default) |
+| `MQTT_PROTOCOL_V5` | 5 | MQTT 5.0 |
+
+Change the version via the C++ wrapper:
+
+```cpp
+cli.setProtocolVersion(MQTT_PROTOCOL_V5);
+```
+
+Or directly on the struct:
+
+```c
+cli->protocol_version = MQTT_PROTOCOL_V5;
+```
+
+## Building
+
+<Tabs>
+  <Tab title="Makefile (configure)">
+    ```bash
+    # Basic MQTT support
+    ./configure --with-mqtt && make
+
+    # MQTT + TLS
+    ./configure --with-mqtt --with-openssl && make clean && make
+    ```
+  </Tab>
+  <Tab title="CMake">
+    ```bash
+    cmake -B build -DWITH_MQTT=ON
+    cmake --build build
+
+    # With TLS
+    cmake -B build -DWITH_MQTT=ON -DWITH_OPENSSL=ON
+    cmake --build build
+    ```
+  </Tab>
+</Tabs>

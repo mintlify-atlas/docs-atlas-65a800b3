@@ -1,0 +1,520 @@
+---
+title: Event Loop
+description: A deep dive into the libhv event loop — hloop_t in C and EventLoop in C++. Covers creation, timers, idle events, signals, custom events, thread-safe dispatch, and running a loop in a background thread.
+---
+
+The event loop is the heart of libhv. All I/O, timers, idle callbacks, signals, and custom events are driven by a single `hloop_t` object (C) or `hv::EventLoop` object (C++). One loop runs on one thread; for multi-threaded programs you create one loop per thread or use `EventLoopThread` / `EventLoopThreadPool`.
+
+## Core types
+
+| C type | C++ wrapper | Purpose |
+|---|---|---|
+| `hloop_t` | `hv::EventLoop` | The event loop itself |
+| `hio_t` | `hv::SocketChannel` | I/O handle (TCP, UDP, file, pipe…) |
+| `htimer_t` / `htimeout_t` / `hperiod_t` | `TimerID` | Timers |
+| `hidle_t` | — | Idle callbacks |
+| `hsignal_t` | — | Signal handlers |
+| `hevent_t` | `hv::Event` | Generic / custom events |
+
+## Creating and running a loop
+
+<Tabs>
+  <Tab title="C">
+    <Steps>
+      <Step title="Create the loop">
+        ```c
+        #include "hloop.h"
+
+        // HLOOP_FLAG_AUTO_FREE: hloop_free is called automatically when hloop_run returns.
+        // Pass 0 for manual lifetime management.
+        hloop_t* loop = hloop_new(HLOOP_FLAG_AUTO_FREE);
+        ```
+
+        Useful flags:
+
+        | Flag | Effect |
+        |---|---|
+        | `HLOOP_FLAG_AUTO_FREE` | Free the loop when `hloop_run` returns |
+        | `HLOOP_FLAG_RUN_ONCE` | Process one batch of events then return |
+        | `HLOOP_FLAG_QUIT_WHEN_NO_ACTIVE_EVENTS` | Stop automatically when there is nothing left to do |
+      </Step>
+
+      <Step title="Register events (timers, I/O, etc.)">
+        ```c
+        // Timer that fires every second, forever
+        htimer_add(loop, on_timer, 1000, INFINITE);
+
+        // TCP server
+        hloop_create_tcp_server(loop, "0.0.0.0", 8080, on_accept);
+        ```
+      </Step>
+
+      <Step title="Run the loop (blocks until stopped)">
+        ```c
+        hloop_run(loop);
+        ```
+      </Step>
+
+      <Step title="Stop and free">
+        ```c
+        // Thread-safe: can be called from another thread.
+        // In the loop thread it sets a flag; from another thread it wakes the poll syscall.
+        hloop_stop(loop);
+
+        // Only call hloop_free if you did NOT use HLOOP_FLAG_AUTO_FREE.
+        hloop_free(&loop);
+        ```
+      </Step>
+    </Steps>
+  </Tab>
+
+  <Tab title="C++">
+    <Steps>
+      <Step title="Create an EventLoop">
+        ```cpp
+        #include "EventLoop.h"
+        using namespace hv;
+
+        // Creates a new hloop_t internally.
+        auto loop = std::make_shared<EventLoop>();
+
+        // Or wrap an existing hloop_t:
+        // auto loop = std::make_shared<EventLoop>(existing_hloop);
+        ```
+      </Step>
+
+      <Step title="Register events">
+        ```cpp
+        // Fires every second, forever (like JS setInterval)
+        loop->setInterval(1000, [](TimerID id) {
+            printf("tick\n");
+        });
+
+        // Fires once after 10 s, then stops the loop (like JS setTimeout)
+        loop->setTimeout(10000, [&loop](TimerID id) {
+            loop->stop();
+        });
+        ```
+      </Step>
+
+      <Step title="Run (blocks until stopped)">
+        ```cpp
+        loop->run();
+        ```
+      </Step>
+    </Steps>
+  </Tab>
+</Tabs>
+
+## Event types
+
+### IO events
+
+IO events watch a file descriptor for readability or writability. The low-level API lets you attach any fd; higher-level helpers handle TCP/UDP sockets for you.
+
+```c
+// Low-level: add fd to the loop manually
+hio_t* io = hio_get(loop, fd);
+hio_setcb_read(io, on_read);
+hio_read(io);           // start watching HV_READ
+hio_write(io, buf, n);  // non-blocking write (queued internally)
+hio_close(io);          // close and fire hclose_cb
+```
+
+### Timers
+
+libhv provides two timer flavours:
+
+**`htimeout_t` — interval timer**
+
+Fires after `timeout_ms` milliseconds, repeating `repeat` times (`INFINITE` = forever).
+
+```c
+// Fire on_timer every 2 s, 5 times total
+htimer_t* timer = htimer_add(loop, on_timer, 2000, 5);
+
+// Cancel early
+htimer_del(timer);
+
+// Reset (restart the countdown); pass 0 to keep the original timeout
+htimer_reset(timer, 0);
+```
+
+**`hperiod_t` — cron-style wall-clock timer**
+
+Fires at calendar-aligned times (minute, hour, day, week, month).
+
+```c
+// Fire cron_minutely every minute (minute field = -1 means "every")
+htimer_add_period(loop, cron_minutely, -1, -1, -1, -1, -1, INFINITE);
+
+// Fire cron_hourly at HH:30 every hour
+htimer_add_period(loop, cron_hourly, 30, -1, -1, -1, -1, INFINITE);
+
+// Fire at 01:30 every day
+htimer_add_period(loop, daily_job, 30, 1, -1, -1, -1, INFINITE);
+```
+
+The signature is `(loop, cb, minute, hour, day, week, month, repeat)`. Use `-1` as a wildcard for "every".
+
+**Full example from `htimer_test.c`:**
+
+```c
+#include "hloop.h"
+#include "hbase.h"
+
+void on_timer(htimer_t* timer) {
+    printf("time=%llus on_timer\n", LLU(hloop_now(hevent_loop(timer))));
+}
+
+void on_timer_quit(htimer_t* timer) {
+    printf("time=%llus quitting\n", LLU(hloop_now(hevent_loop(timer))));
+    hloop_stop(hevent_loop(timer));
+}
+
+void cron_hourly(htimer_t* timer) {
+    time_t tt = time(NULL);
+    printf("cron_hourly: %s\n", ctime(&tt));
+}
+
+int main() {
+    hloop_t* loop = hloop_new(0);
+
+    // Repeat 3 times, 1 s apart
+    htimer_add(loop, on_timer, 1000, 3);
+
+    // Cron: fire at the next HH:MM+1 mark
+    int minute = time(NULL) % 3600 / 60;
+    htimer_add_period(loop, cron_hourly, minute + 1, -1, -1, -1, -1, INFINITE);
+
+    // Stop the loop after 60 s
+    htimer_add(loop, on_timer_quit, 60000, 1);
+
+    hloop_run(loop);
+    hloop_free(&loop);
+    return 0;
+}
+```
+
+### Idle events
+
+Idle callbacks run whenever the loop has nothing else to do. You can assign a priority (`HEVENT_LOWEST_PRIORITY` = -5 … `HEVENT_HIGHEST_PRIORITY` = 5).
+
+```c
+void on_idle(hidle_t* idle) {
+    printf("idle event_id=%llu priority=%d\n",
+           LLU(hevent_id(idle)), hevent_priority(idle));
+}
+
+// Register idle, fire 10 times then auto-remove (INFINITE = forever)
+hidle_t* idle = hidle_add(loop, on_idle, 10);
+hevent_set_priority(idle, HEVENT_LOW_PRIORITY);
+
+// Remove manually
+hidle_del(idle);
+```
+
+### Signal events
+
+```c
+void on_signal(hsignal_t* sig) {
+    printf("caught signal %d\n", (int)hevent_id(sig));
+    hloop_stop(hevent_loop(sig));
+}
+
+// Handle Ctrl-C cleanly
+hsignal_add(loop, on_signal, SIGINT);
+```
+
+### Custom events
+
+`hloop_post_event` is **thread-safe** and is the canonical way to send work from any thread to the loop thread.
+
+```c
+void on_custom_events(hevent_t* ev) {
+    printf("custom event_type=%d userdata=%ld\n",
+           (int)ev->event_type, (long)(intptr_t)ev->userdata);
+}
+
+// Post from any thread:
+hevent_t ev;
+memset(&ev, 0, sizeof(hevent_t));
+ev.event_type = (hevent_type_e)(HEVENT_TYPE_CUSTOM + 1);
+ev.cb         = on_custom_events;
+ev.userdata   = (void*)(intptr_t)42;
+hloop_post_event(loop, &ev);
+```
+
+## Complete hloop_test.c example
+
+The following is a condensed version of `examples/hloop_test.c` showing all event types together:
+
+```c
+#include "hloop.h"
+#include "hbase.h"
+
+void on_idle(hidle_t* idle) {
+    printf("on_idle priority=%d\n", hevent_priority(idle));
+}
+
+void on_timer(htimer_t* timer) {
+    printf("on_timer time=%llus\n", LLU(hloop_now(hevent_loop(timer))));
+}
+
+void on_stdin(hio_t* io, void* buf, int readbytes) {
+    printf("> %s\n", (char*)buf);
+    if (strncmp((char*)buf, "quit", 4) == 0) {
+        hloop_stop(hevent_loop(io));
+    }
+}
+
+void on_signal(hsignal_t* sig) {
+    printf("signal %d\n", (int)hevent_id(sig));
+    hloop_stop(hevent_loop(sig));
+}
+
+void on_custom_event(hevent_t* ev) {
+    printf("custom event userdata=%ld\n", (long)(intptr_t)ev->userdata);
+}
+
+int main() {
+    hloop_t* loop = hloop_new(0);
+
+    // Idle events at several priorities
+    for (int i = HEVENT_LOWEST_PRIORITY; i <= HEVENT_HIGHEST_PRIORITY; ++i) {
+        hidle_t* idle = hidle_add(loop, on_idle, 10);
+        hevent_set_priority(idle, i);
+    }
+
+    // Timeout timers
+    for (int i = 1; i <= 5; ++i) {
+        htimer_add(loop, on_timer, i * 1000, 3);
+    }
+
+    // Signal handler
+    hsignal_add(loop, on_signal, SIGINT);
+
+    // Non-blocking stdin
+    char buf[64];
+    hread(loop, 0, buf, sizeof(buf), on_stdin);
+
+    // Custom events (thread-safe dispatch)
+    for (int i = 0; i < 5; ++i) {
+        hevent_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.event_type = (hevent_type_e)(HEVENT_TYPE_CUSTOM + i);
+        ev.cb         = on_custom_event;
+        ev.userdata   = (void*)(intptr_t)i;
+        hloop_post_event(loop, &ev);
+    }
+
+    hloop_run(loop);
+    hloop_free(&loop);
+    return 0;
+}
+```
+
+## Thread-safe dispatch
+
+### C — `hloop_post_event`
+
+`hloop_post_event` is the only portable way to send work to a running loop from another thread. The loop wakes up from its blocking poll call and executes the callback on the loop thread.
+
+```c
+// Worker thread:
+hevent_t ev;
+memset(&ev, 0, sizeof(hevent_t));
+ev.event_type = (hevent_type_e)(HEVENT_TYPE_CUSTOM + 1);
+ev.cb         = my_callback;
+ev.userdata   = my_data;
+hloop_post_event(loop, &ev);
+```
+
+### C++ — `runInLoop` / `queueInLoop`
+
+<Tabs>
+  <Tab title="runInLoop">
+    Executes `fn` immediately if already on the loop thread; otherwise queues it (equivalent to `queueInLoop`).
+
+    ```cpp
+    loop->runInLoop([]() {
+        printf("running on loop thread, tid=%ld\n", hv_gettid());
+    });
+    ```
+  </Tab>
+
+  <Tab title="queueInLoop">
+    Always queues `fn` for execution on the next loop iteration, even if called from the loop thread.
+
+    ```cpp
+    loop->queueInLoop([]() {
+        printf("queued, tid=%ld\n", hv_gettid());
+    });
+    ```
+  </Tab>
+</Tabs>
+
+## JavaScript-style timer API (C++)
+
+`EventLoop` exposes `setTimeout` and `setInterval` that mirror the JavaScript browser API. Both are **thread-safe** — they use `runInLoop` internally.
+
+```cpp
+#include "EventLoop.h"
+using namespace hv;
+
+auto loop = std::make_shared<EventLoop>();
+
+// Fire once after 5 s
+TimerID t1 = loop->setTimeout(5000, [](TimerID id) {
+    printf("fired once after 5 s\n");
+});
+
+// Fire every 1 s forever
+TimerID t2 = loop->setInterval(1000, [](TimerID id) {
+    printf("tick\n");
+});
+
+// Cancel a timer (thread-safe)
+loop->killTimer(t2);
+
+// Restart a timer (thread-safe)
+loop->resetTimer(t1, 3000); // restart with 3 s timeout
+
+loop->run();
+```
+
+**Full example from `EventLoop_test.cpp`:**
+
+```cpp
+#include "hv.h"
+#include "EventLoop.h"
+using namespace hv;
+
+static void onTimer(TimerID timerID, int n) {
+    printf("tid=%ld timerID=%lu time=%lus n=%d\n",
+           hv_gettid(), (unsigned long)timerID, (unsigned long)time(NULL), n);
+}
+
+int main() {
+    auto loop = std::make_shared<EventLoop>();
+
+    // Fire every 1 s
+    loop->setInterval(1000, std::bind(onTimer, std::placeholders::_1, 100));
+
+    // Stop after 10 s
+    loop->setTimeout(10000, [&loop](TimerID timerID) {
+        loop->stop();
+    });
+
+    loop->queueInLoop([]() {
+        printf("queueInLoop tid=%ld\n", hv_gettid());
+    });
+
+    loop->runInLoop([]() {
+        printf("runInLoop tid=%ld\n", hv_gettid());
+    });
+
+    loop->run(); // blocks until stopped
+    return 0;
+}
+```
+
+## EventLoopThread — background loop thread
+
+`EventLoopThread` runs an `EventLoop` on a dedicated `std::thread`. The constructor creates the thread; `start()` launches the loop; `stop()` + `join()` cleanly shuts it down (the destructor calls both automatically).
+
+```cpp
+#include "EventLoopThread.h"
+using namespace hv;
+
+EventLoopThread loopThread;
+
+// Start the loop on a background thread (blocks until running)
+loopThread.start();
+
+// Get the EventLoopPtr and schedule work on it
+EventLoopPtr loop = loopThread.loop();
+loop->queueInLoop([]() {
+    printf("hello from loop thread %ld\n", hv_gettid());
+});
+
+// Schedule a timer from the main thread (thread-safe)
+loop->setInterval(1000, [](TimerID id) {
+    printf("background tick\n");
+});
+
+// Stop and join
+loopThread.stop(true);
+```
+
+<Tip>
+Pass a `pre` functor to `start()` to run initialization code on the loop thread before the loop begins, and a `post` functor to run cleanup after the loop exits:
+
+```cpp
+loopThread.start(
+    /*wait_thread_started=*/true,
+    /*pre=*/[]() -> int {
+        printf("loop thread started, tid=%ld\n", hv_gettid());
+        return 0; // non-zero aborts the loop
+    },
+    /*post=*/[]() -> int {
+        printf("loop thread stopped\n");
+        return 0;
+    }
+);
+```
+</Tip>
+
+## Loop introspection
+
+```c
+hloop_status_e s = hloop_status(loop); // STOP / RUNNING / PAUSE / DESTROY
+
+uint64_t now_s  = hloop_now(loop);       // seconds
+uint64_t now_ms = hloop_now_ms(loop);    // milliseconds
+uint64_t now_us = hloop_now_hrtime(loop);// microseconds (high-resolution)
+
+uint32_t nios    = hloop_nios(loop);    // active I/O handles
+uint32_t ntimers = hloop_ntimers(loop); // active timers
+uint32_t nidles  = hloop_nidles(loop);  // active idle callbacks
+uint32_t nact    = hloop_nactives(loop);// total active events
+
+long pid = hloop_pid(loop); // PID of the thread that called hloop_run
+long tid = hloop_tid(loop); // TID of the thread that called hloop_run
+```
+
+## Pause and resume
+
+```c
+hloop_pause(loop);  // stop polling (no callbacks fire while paused)
+hloop_resume(loop); // resume polling
+hloop_wakeup(loop); // wake from blocking poll without stopping
+```
+
+## Embedding an existing hloop_t into C++
+
+If your application already uses `hloop_t` directly you can wrap it with `EventLoop` without transferring ownership:
+
+```cpp
+hloop_t* raw = hloop_new(0);
+
+// is_loop_owner = false: EventLoop will NOT free raw on destruction
+auto loop = std::make_shared<EventLoop>(raw);
+
+// Use loop->setInterval, loop->runInLoop, etc. normally
+loop->run();
+
+// You are responsible for freeing raw
+hloop_free(&raw);
+```
+
+## IO backend
+
+libhv automatically selects the most efficient I/O backend available on the platform:
+
+```c
+const char* backend = hio_engine();
+// "epoll" on Linux, "kqueue" on macOS/BSD,
+// "iocp" on Windows, "io_uring" (if compiled in), etc.
+printf("using %s\n", backend);
+```

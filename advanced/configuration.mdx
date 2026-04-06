@@ -1,0 +1,263 @@
+---
+title: Configuration
+description: Compile-time feature flags and runtime configuration for libhv servers and logging.
+---
+
+libhv has two layers of configuration: **compile-time flags** that select which modules and SSL backends to include, and **runtime configuration** that controls server behaviour, connection limits, and logging.
+
+---
+
+## Compile-time flags
+
+### Module flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `WITH_EVPP` | `yes` / `ON` | C++ event-loop wrappers (`TcpServer`, `TcpClient`, `EventLoop`, …) |
+| `WITH_HTTP` | `yes` / `ON` | HTTP parser and message types |
+| `WITH_HTTP_SERVER` | `yes` / `ON` | `HttpServer`, `WebSocketServer` |
+| `WITH_HTTP_CLIENT` | `yes` / `ON` | `HttpClient`, `WebSocketClient` |
+| `WITH_MQTT` | `no` / `OFF` | MQTT client (`mqtt_client_t`, `MqttClient`) |
+| `WITH_PROTOCOL` | `no` / `OFF` | Protocol helpers: DNS, FTP, SMTP, ICMP |
+| `WITH_KCP` | `no` / `OFF` | KCP/RUDP reliable-UDP transport |
+
+### SSL/TLS backends (pick one)
+
+| Flag | Description |
+|---|---|
+| `WITH_OPENSSL` | Use OpenSSL (most common) |
+| `WITH_GNUTLS` | Use GnuTLS |
+| `WITH_MBEDTLS` | Use Mbed TLS (embedded targets) |
+
+### Feature flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `ENABLE_UDS` | `no` / `OFF` | Unix Domain Socket support (`hsocket.h`) |
+| `ENABLE_WINDUMP` | `no` / `OFF` | Windows MiniDumpWriteDump on crash |
+| `USE_MULTIMAP` | `no` / `OFF` | Use `multimap` for HTTP headers (duplicate keys) |
+| `WITH_IO_URING` | `no` / `OFF` | Linux io_uring backend |
+| `WITH_CURL` | `no` / `OFF` | Use libcurl for the HTTP client |
+| `WITH_NGHTTP2` | `no` / `OFF` | HTTP/2 support via nghttp2 |
+
+### Setting flags
+
+<Tabs>
+  <Tab title="Makefile (configure)">
+    Edit `config.ini` or pass flags to `./configure`:
+
+    ```bash
+    # Enable OpenSSL, MQTT, and Unix Domain Sockets
+    ./configure --with-openssl --with-mqtt --enable-uds
+
+    # Enable KCP / reliable UDP
+    ./configure --with-kcp
+
+    # Build from config.ini directly after editing
+    make
+    ```
+
+    `config.ini` stores the resolved values. **Do not edit `config.ini` by hand**; run `./configure` instead.
+
+    ```ini
+    # config.ini (generated — shown for reference)
+    WITH_OPENSSL=yes
+    WITH_MQTT=yes
+    ENABLE_UDS=yes
+    WITH_KCP=no
+    ```
+  </Tab>
+  <Tab title="CMake">
+    Pass `-D` flags on the command line:
+
+    ```bash
+    cmake -B build \
+      -DWITH_OPENSSL=ON \
+      -DWITH_MQTT=ON \
+      -DENABLE_UDS=ON \
+      -DWITH_KCP=OFF
+    cmake --build build
+    ```
+
+    Or configure interactively:
+
+    ```bash
+    cmake -B build -DCMAKE_BUILD_TYPE=Release
+    ccmake build   # or cmake-gui build
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## Runtime configuration (`httpd.conf`)
+
+libhv's `httpd` server daemon reads a simple `key = value` configuration file. The format also applies to any application that calls `conf_parse()` / `hconf_get()`.
+
+### Example — `etc/httpd.conf`
+
+```ini
+# Logging
+loglevel         = INFO
+log_remain_days  = 3
+log_filesize     = 64M
+
+# Multi-process mode (recommended for production)
+# "auto" expands to the number of CPU cores
+worker_processes = auto
+worker_threads   = 1
+
+# Multi-thread mode (alternative)
+# worker_processes = 1
+# worker_threads   = auto
+
+# Disable forking for debugging
+# worker_processes = 0
+
+# Connection limits
+# max_connections = workers * worker_connections
+worker_connections = 1024
+
+# HTTP server
+http_port        = 8080
+https_port       = 8443
+document_root    = html
+home_page        = index.html
+index_of         = /downloads/
+keepalive_timeout = 75000   # ms
+limit_rate        = 500     # KB/s
+access_log        = off
+cors              = true
+
+# SSL/TLS
+ssl_certificate     = cert/server.crt
+ssl_privatekey      = cert/server.key
+ssl_ca_certificate  = cert/cacert.pem
+```
+
+---
+
+## Logging configuration
+
+libhv's logger is configured at runtime through the API or through `httpd.conf`.
+
+### Log levels
+
+| Name | Value | Description |
+|---|---|---|
+| `VERBOSE` | 0 | Everything including debug spam |
+| `DEBUG` | 1 | Development-level detail |
+| `INFO` | 2 | Normal operational messages |
+| `WARN` | 3 | Non-fatal anomalies |
+| `ERROR` | 4 | Recoverable errors |
+| `FATAL` | 5 | Unrecoverable errors |
+| `SILENT` | 6 | Suppress all output |
+
+### Programmatic logging setup
+
+```c
+#include "hlog.h"
+
+// Write to a file, rotating at 64 MB, keeping 7 days of history
+logger_set_file(default_logger, "logs/myapp.log");
+logger_set_level(default_logger, LOG_LEVEL_INFO);
+logger_set_max_filesize(default_logger, 64 * 1024 * 1024); // 64 MB
+logger_set_remain_days(default_logger, 7);
+logger_enable_fsync(default_logger, 0); // async for performance
+
+// Log macros
+hlogi("server started on port %d", port);
+hlogw("high memory usage: %zu MB", mem_mb);
+hloge("connection failed: %s", strerror(errno));
+```
+
+### `httpd.conf` logging options
+
+| Key | Type | Description |
+|---|---|---|
+| `loglevel` | string | One of: VERBOSE, DEBUG, INFO, WARN, ERROR, FATAL, SILENT |
+| `log_remain_days` | int | Days to keep rotated log files |
+| `log_filesize` | string | Max file size before rotation (e.g. `64M`, `1G`) |
+| `logfile` | path | Log file path (default: none, log to stderr) |
+
+---
+
+## HttpServer configuration
+
+### Struct fields
+
+```cpp
+typedef struct http_server_s {
+    char     host[64];            // default "0.0.0.0"
+    int      port;                // HTTP port
+    int      https_port;          // HTTPS port
+    int      http_version;        // 1 = HTTP/1.x, 2 = HTTP/2
+    int      worker_processes;    // 0 = single-process
+    int      worker_threads;      // 0 = single-thread
+    uint32_t worker_connections;  // per-worker connection limit (default 1024)
+} http_server_t;
+```
+
+Total max connections = `max(worker_processes, 1) × worker_threads × worker_connections`.
+
+### C++ API
+
+```cpp
+HttpServer server;
+server.setHost("0.0.0.0");
+server.setPort(8080, /*ssl_port=*/8443);
+server.setProcessNum(4);       // fork 4 worker processes
+server.setThreadNum(2);        // 2 I/O threads per process
+server.setMaxWorkerConnectionNum(2048);
+server.run();
+```
+
+### Choosing multi-process vs multi-thread
+
+<Tabs>
+  <Tab title="Multi-process (production default)">
+    ```ini
+    worker_processes = auto   # one per CPU core
+    worker_threads   = 1
+    ```
+
+    Processes are isolated — a crash in one worker does not affect others. The OS handles `SO_REUSEPORT` load balancing across processes.
+  </Tab>
+  <Tab title="Multi-thread">
+    ```ini
+    worker_processes = 1
+    worker_threads   = auto   # one per CPU core
+    ```
+
+    Lower memory footprint than processes; shared address space simplifies sharing in-memory state. Use `runInLoop` / `queueInLoop` for cross-thread access (see [Multi-threading](/advanced/multithreading)).
+  </Tab>
+  <Tab title="Single-process/thread (debug)">
+    ```ini
+    worker_processes = 0
+    worker_threads   = 0
+    ```
+
+    Runs the event loop in the calling thread. Easy to attach a debugger.
+  </Tab>
+</Tabs>
+
+---
+
+## Proxy configuration
+
+`httpd.conf` supports both forward and reverse proxy rules under a `[proxy]` section:
+
+```ini
+[proxy]
+proxy_connect_timeout = 10000   # ms
+proxy_read_timeout    = 60000   # ms
+proxy_write_timeout   = 60000   # ms
+
+# Forward proxy
+forward_proxy   = true
+trust_proxies   = *httpbin.org;*postman-echo.com
+
+# Reverse proxy rules: path => upstream
+/api/   => http://backend-service:8000/
+/media/ => http://cdn-origin:9000/
+```

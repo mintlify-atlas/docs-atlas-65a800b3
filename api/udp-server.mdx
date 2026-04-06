@@ -1,0 +1,284 @@
+---
+title: 'UdpServer'
+description: 'Asynchronous UDP server that binds to a port and exchanges datagrams with multiple peers using a single socket.'
+---
+
+`UdpServer` is a C++ class in the `hv` namespace that wraps a single bound UDP socket and an `EventLoopThread`. Unlike `TcpServer`, there is one shared socket for all peers; the server identifies peers by their source address on each received datagram.
+
+The class hierarchy is:
+
+```
+UdpServerTmpl<TSocketChannel>   (owns its EventLoopThread)
+  └─ UdpServerEventLoopTmpl<TSocketChannel>  (core logic)
+```
+
+`UdpServer` is a `typedef` for `UdpServerTmpl<SocketChannel>`.
+
+---
+
+## Constructor
+
+```cpp
+// evpp/UdpServer.h
+UdpServer(EventLoopPtr loop = NULL)
+```
+
+<ParamField path="loop" type="EventLoopPtr" default="NULL">
+  An existing event loop to reuse. When `NULL` (the default), `UdpServer` creates and owns its own `EventLoopThread`.
+</ParamField>
+
+---
+
+## Socket lifecycle
+
+### createsocket
+
+```cpp
+int createsocket(int port, const char* host = "0.0.0.0")
+```
+
+Creates and binds a UDP socket via `hloop_create_udp_server`. Call before `start()`.
+
+<ParamField path="port" type="int" required>
+  UDP port number to bind.
+</ParamField>
+<ParamField path="host" type="const char*" default="0.0.0.0">
+  Interface address to bind. Use `"0.0.0.0"` to listen on all interfaces.
+</ParamField>
+
+**Returns** the bound socket file descriptor (`>= 0`) on success, or `-1` on error.
+
+---
+
+### closesocket
+
+```cpp
+void closesocket()
+```
+
+Closes the UDP socket asynchronously (thread-safe).
+
+---
+
+## Server lifecycle
+
+### start
+
+```cpp
+void start(bool wait_threads_started = true)
+```
+
+Starts the event loop thread and begins receiving datagrams. Thread-safe.
+
+<ParamField path="wait_threads_started" type="bool" default="true">
+  When `true`, blocks until the event loop thread is running.
+</ParamField>
+
+---
+
+### stop
+
+```cpp
+void stop(bool wait_threads_stopped = true)
+```
+
+Closes the socket and stops the event loop thread. Thread-safe.
+
+<ParamField path="wait_threads_stopped" type="bool" default="true">
+  When `true`, blocks until the event loop thread has exited.
+</ParamField>
+
+---
+
+### loop
+
+```cpp
+const EventLoopPtr& loop()
+```
+
+Returns the server's event loop. Use this to schedule timers or post events from other threads.
+
+---
+
+## Sending datagrams
+
+All `sendto` overloads are thread-safe.
+
+```cpp
+int sendto(const void* data, int size, struct sockaddr* peeraddr = NULL)
+int sendto(Buffer* buf,                struct sockaddr* peeraddr = NULL)
+int sendto(const std::string& str,     struct sockaddr* peeraddr = NULL)
+```
+
+<ParamField path="data" type="const void*" required>
+  Pointer to the bytes to transmit.
+</ParamField>
+<ParamField path="size" type="int" required>
+  Number of bytes to transmit.
+</ParamField>
+<ParamField path="peeraddr" type="struct sockaddr*" default="NULL">
+  Destination address. When `NULL`, the datagram is sent to the last peer address associated with the underlying `hio_t`. Within `onMessage`, the channel's peer address is already set to the sender, so you can call `channel->write(buf)` directly for a simple echo.
+</ParamField>
+
+**Returns** the number of bytes sent, or a negative error code.
+
+---
+
+## Callbacks
+
+Assign these public function objects before calling `start()`.
+
+```cpp
+std::function<void(const SocketChannelPtr&, Buffer*)> onMessage;
+std::function<void(const SocketChannelPtr&, Buffer*)> onWriteComplete;
+```
+
+### onMessage
+
+Called when a datagram arrives. `buf` contains the full UDP payload. The peer address is available via `channel->peeraddr()`.
+
+```cpp
+srv.onMessage = [](const SocketChannelPtr& channel, Buffer* buf) {
+    printf("< %.*s from %s\n",
+           (int)buf->size(), (char*)buf->data(),
+           channel->peeraddr().c_str());
+    // echo back to the same peer
+    channel->write(buf);
+};
+```
+
+### onWriteComplete
+
+Called after a `sendto()` / `write()` has been flushed. Use `channel->isWriteComplete()` to check whether the write queue is fully drained.
+
+---
+
+## Public data members
+
+```cpp
+std::string       host;     // bound address
+int               port;     // bound port
+SocketChannelPtr  channel;  // the underlying UDP channel
+```
+
+---
+
+## C API
+
+Declared in `event/hloop.h`.
+
+### hloop\_create\_udp\_server
+
+```c
+hio_t* hloop_create_udp_server(hloop_t* loop, const char* host, int port);
+```
+
+Creates a UDP socket, binds it to `host:port`, and attaches it to the event loop. Returns the `hio_t*` on success or `NULL` on error.
+
+<ParamField path="loop" type="hloop_t*" required>
+  The event loop that will drive the server.
+</ParamField>
+<ParamField path="host" type="const char*" required>
+  Bind address (e.g., `"0.0.0.0"`).
+</ParamField>
+<ParamField path="port" type="int" required>
+  UDP port to bind.
+</ParamField>
+
+After calling `hloop_create_udp_server`, set a read callback and start reading:
+
+```c
+void on_recv(hio_t* io, void* buf, int readbytes) {
+    // echo
+    hio_sendto(io, buf, readbytes, hio_peeraddr(io));
+}
+
+hio_t* io = hloop_create_udp_server(loop, "0.0.0.0", 1234);
+hio_setcb_read(io, on_recv);
+hio_read_start(io);
+```
+
+---
+
+## Complete example
+
+Source: `evpp/UdpServer_test.cpp`
+
+```cpp
+#include <iostream>
+#include "UdpServer.h"
+
+using namespace hv;
+
+int main(int argc, char* argv[]) {
+    if (argc < 2) {
+        printf("Usage: %s port\n", argv[0]);
+        return -10;
+    }
+    int port = atoi(argv[1]);
+
+    UdpServer srv;
+    int bindfd = srv.createsocket(port);
+    if (bindfd < 0) {
+        return -20;
+    }
+    printf("server bind on port %d, bindfd=%d\n", port, bindfd);
+
+    srv.onMessage = [](const SocketChannelPtr& channel, Buffer* buf) {
+        // echo
+        printf("< %.*s\n", (int)buf->size(), (char*)buf->data());
+        channel->write(buf);
+    };
+
+    srv.start();
+
+    std::string str;
+    while (std::getline(std::cin, str)) {
+        if (str == "close") {
+            srv.closesocket();
+        } else if (str == "start") {
+            srv.start();
+        } else if (str == "stop") {
+            srv.stop();
+            break;
+        } else {
+            // broadcast to the last known peer
+            srv.sendto(str);
+        }
+    }
+
+    return 0;
+}
+```
+
+**Build and run:**
+
+```bash
+# Build
+make evpp
+
+# Run server
+bin/UdpServer_test 1234
+
+# In another terminal
+bin/UdpClient_test 1234
+```
+
+---
+
+## Key differences from TcpServer
+
+| | `TcpServer` | `UdpServer` |
+|---|---|---|
+| Socket type | Stream (SOCK_STREAM) | Datagram (SOCK_DGRAM) |
+| Connection | Per-client `SocketChannel` | Single shared channel |
+| `onConnection` callback | Yes (connect/disconnect) | Not applicable |
+| Thread pool | Yes (`setThreadNum`) | Single event loop thread |
+| Reliability | OS-guaranteed | Best-effort (application responsible) |
+
+---
+
+## See also
+
+- [UdpClient](/api/udp-client) — Sending side
+- [TcpServer](/api/tcp-server) — Stream-oriented server

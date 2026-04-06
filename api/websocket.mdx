@@ -1,0 +1,405 @@
+---
+title: "WebSocket"
+description: "API reference for libhv WebSocket — server-side service callbacks, WebSocketChannel, and the WebSocketClient."
+---
+
+## Overview
+
+libhv WebSocket support is built on top of the HTTP server infrastructure. A `WebSocketService` provides three callbacks (`onopen`, `onmessage`, `onclose`), and `WebSocketServer` registers that service. The same `HttpServer` can serve both HTTP routes and WebSocket connections simultaneously.
+
+```cpp
+#include "WebSocketServer.h"
+#include "HttpServer.h"
+using namespace hv;
+
+int main() {
+    WebSocketService wss;
+    wss.onopen    = [](const WebSocketChannelPtr& ch, const HttpRequestPtr& req) {
+        printf("client connected: %s\n", req->Path().c_str());
+    };
+    wss.onmessage = [](const WebSocketChannelPtr& ch, const std::string& msg) {
+        ch->send(msg);   // echo
+    };
+    wss.onclose   = [](const WebSocketChannelPtr& ch) {
+        printf("client disconnected\n");
+    };
+
+    WebSocketServer server(&wss);
+    server.setPort(8080);
+    server.run();
+    return 0;
+}
+```
+
+---
+
+## C API
+
+Defined as preprocessor aliases in `http/server/WebSocketServer.h`:
+
+```c
+#define websocket_server_t     http_server_t
+#define websocket_server_run   http_server_run
+#define websocket_server_stop  http_server_stop
+```
+
+### `websocket_server_run`
+
+```c
+int websocket_server_run(websocket_server_t* server, int wait)
+```
+
+Starts the WebSocket server. When `wait` is `1`, the call blocks. When `wait` is `0`, it starts in the background.
+
+### `websocket_server_stop`
+
+```c
+int websocket_server_stop(websocket_server_t* server)
+```
+
+Stops all event loops and joins all threads.
+
+---
+
+## `hv::WebSocketService` struct
+
+**Header:** `http/server/WebSocketServer.h`
+
+```cpp
+struct WebSocketService {
+    std::function<void(const WebSocketChannelPtr&, const HttpRequestPtr&)> onopen;
+    std::function<void(const WebSocketChannelPtr&, const std::string&)>    onmessage;
+    std::function<void(const WebSocketChannelPtr&)>                        onclose;
+    int ping_interval;   // ms; 0 = disabled
+
+    void setPingInterval(int ms);
+};
+```
+
+### `onopen`
+
+```cpp
+std::function<void(const WebSocketChannelPtr& channel, const HttpRequestPtr& request)>
+```
+
+Called when a WebSocket handshake completes. `request` is the HTTP upgrade request and provides access to headers, path, and query parameters.
+
+### `onmessage`
+
+```cpp
+std::function<void(const WebSocketChannelPtr& channel, const std::string& msg)>
+```
+
+Called for each complete WebSocket message (text or binary). The opcode can be queried from the channel if needed.
+
+### `onclose`
+
+```cpp
+std::function<void(const WebSocketChannelPtr& channel)>
+```
+
+Called when the connection is closed by either side.
+
+### `setPingInterval`
+
+```cpp
+void setPingInterval(int ms)
+```
+
+Enables automatic server-side ping frames sent every `ms` milliseconds. Clients that do not pong within the interval are disconnected.
+
+---
+
+## `hv::WebSocketServer` class
+
+`WebSocketServer` extends `HttpServer` (which itself extends `http_server_t`).
+
+**Header:** `http/server/WebSocketServer.h`
+
+### Constructor
+
+```cpp
+WebSocketServer(WebSocketService* service = NULL)
+```
+
+### `registerWebSocketService`
+
+```cpp
+void registerWebSocketService(WebSocketService* service)
+```
+
+Attaches a `WebSocketService` after construction.
+
+### Inherited methods from `HttpServer`
+
+All `HttpServer` methods are available:
+
+```cpp
+void setHost(const char* host = "0.0.0.0")
+void setPort(int port = 0, int ssl_port = 0)
+void setThreadNum(int num)
+void setProcessNum(int num)
+void setMaxWorkerConnectionNum(uint32_t num)
+size_t connectionNum()
+int  run(const char* ip_port = NULL, bool wait = true)
+int  start(const char* ip_port = NULL)
+int  stop()
+int  setSslCtx(hssl_ctx_t ssl_ctx)
+int  newSslCtx(hssl_ctx_opt_t* opt)
+std::shared_ptr<hv::EventLoop> loop(int idx = -1)
+```
+
+See [HTTP Server](/api/http-server) for full documentation of these methods.
+
+### Combining HTTP and WebSocket on one port
+
+Because `WebSocketServer` inherits `HttpServer`, you can register both HTTP routes and WebSocket callbacks on the same server:
+
+```cpp
+HttpService  router;
+WebSocketService wss;
+
+router.GET("/api/status", [](HttpRequest* req, HttpResponse* resp) {
+    resp->String("ok");
+    return 200;
+});
+
+wss.onmessage = [](const WebSocketChannelPtr& ch, const std::string& msg) {
+    ch->send("echo: " + msg);
+};
+
+WebSocketServer server;
+server.registerHttpService(&router);
+server.registerWebSocketService(&wss);
+server.setPort(8080);
+server.run();
+```
+
+---
+
+## `hv::WebSocketChannel` class
+
+Represents a single WebSocket connection. Both server-side and client-side use this same class.
+
+**Header:** `http/WebSocketChannel.h`
+
+```cpp
+typedef std::shared_ptr<hv::WebSocketChannel> WebSocketChannelPtr;
+```
+
+### `send` (text/binary)
+
+```cpp
+int send(const std::string& msg, enum ws_opcode opcode = WS_OPCODE_TEXT, bool fin = true)
+int send(const char* buf, int len, enum ws_opcode opcode = WS_OPCODE_BINARY, bool fin = true)
+```
+
+Sends a WebSocket frame. The default opcode for `std::string` is `WS_OPCODE_TEXT`; for raw buffers it is `WS_OPCODE_BINARY`.
+
+<ParamField path="msg / buf" type="std::string / char*">
+  Message payload.
+</ParamField>
+
+<ParamField path="opcode" type="ws_opcode">
+  WebSocket opcode. See table below.
+</ParamField>
+
+<ParamField path="fin" type="bool" default="true">
+  Whether this is the final fragment. Set to `false` for fragmented messages.
+</ParamField>
+
+### `send` (fragmented)
+
+```cpp
+int send(const char* buf, int len, int fragment, enum ws_opcode opcode = WS_OPCODE_BINARY)
+```
+
+Sends data split into fragments of `fragment` bytes each.
+
+### `sendPing` / `sendPong`
+
+```cpp
+int sendPing()
+int sendPong()
+```
+
+### `close`
+
+```cpp
+int close()
+```
+
+Closes the WebSocket connection (sends a close frame and shuts down the socket).
+
+### `opcode` field
+
+```cpp
+enum ws_opcode opcode;
+```
+
+The opcode of the most recently received frame. Readable in `onmessage` to distinguish text from binary.
+
+---
+
+## WebSocket opcodes
+
+Defined in `wsdef.h`:
+
+| Constant | Value | Description |
+|---|---|---|
+| `WS_OPCODE_TEXT` | `0x1` | UTF-8 text frame |
+| `WS_OPCODE_BINARY` | `0x2` | Binary frame |
+| `WS_OPCODE_CLOSE` | `0x8` | Connection close |
+| `WS_OPCODE_PING` | `0x9` | Ping |
+| `WS_OPCODE_PONG` | `0xA` | Pong |
+
+---
+
+## `hv::WebSocketClient` class
+
+Connects to a WebSocket server from the client side.
+
+**Header:** `http/client/WebSocketClient.h`
+
+```cpp
+class WebSocketClient : public TcpClientTmpl<WebSocketChannel> {
+public:
+    std::string url;
+    std::function<void()>                        onopen;
+    std::function<void()>                        onclose;
+    std::function<void(const std::string& msg)>  onmessage;
+
+    WebSocketClient(EventLoopPtr loop = NULL);
+    virtual ~WebSocketClient();
+
+    int open(const char* url, const http_headers& headers = DefaultHeaders);
+    int close();
+    int send(const std::string& msg);
+    int send(const char* buf, int len, enum ws_opcode opcode = WS_OPCODE_BINARY);
+
+    void setPingInterval(int ms);
+    void setHttpRequest(const HttpRequestPtr& req);     // call before open()
+    const HttpResponsePtr& getHttpResponse();            // call in onopen
+    enum ws_opcode opcode();                            // opcode of last received frame
+};
+```
+
+### Constructor
+
+```cpp
+WebSocketClient(EventLoopPtr loop = NULL)
+```
+
+Creates a client. Optionally shares an existing `EventLoop`. If `loop` is `NULL`, an internal loop thread is started.
+
+### Callbacks
+
+Set these before calling `open()`:
+
+```cpp
+client.onopen    = []() { printf("connected\n"); };
+client.onmessage = [](const std::string& msg) { printf("recv: %s\n", msg.c_str()); };
+client.onclose   = []() { printf("closed\n"); };
+```
+
+### `open`
+
+```cpp
+int open(const char* url, const http_headers& headers = DefaultHeaders)
+```
+
+Connects and performs the WebSocket handshake. `url` must start with `ws://` or `wss://`.
+
+<ParamField path="url" type="const char*">
+  WebSocket URL, e.g. `"ws://localhost:8080/chat"` or `"wss://secure.example.com/ws"`.
+</ParamField>
+
+<ParamField path="headers" type="http_headers">
+  Optional extra HTTP headers for the upgrade request (e.g. `Authorization`).
+</ParamField>
+
+### `close`
+
+```cpp
+int close()
+```
+
+Sends a WebSocket close frame and disconnects.
+
+### `send`
+
+```cpp
+int send(const std::string& msg)                                            // TEXT
+int send(const char* buf, int len, enum ws_opcode opcode = WS_OPCODE_BINARY) // custom opcode
+```
+
+### `setPingInterval`
+
+```cpp
+void setPingInterval(int ms)
+```
+
+Sends automatic client-side ping frames every `ms` milliseconds.
+
+### HTTP upgrade customization
+
+```cpp
+void setHttpRequest(const HttpRequestPtr& req)   // set custom upgrade request (call before open)
+const HttpResponsePtr& getHttpResponse()          // read the upgrade response (call in onopen)
+```
+
+### Reconnect
+
+Inherited from `TcpClientTmpl`:
+```cpp
+void setReconnect(reconn_setting_t* reconn)
+```
+
+`reconn_setting_t` has fields for minimum delay, maximum delay, and maximum retry count.
+
+### Full example
+
+```cpp
+#include "WebSocketClient.h"
+using namespace hv;
+
+int main() {
+    WebSocketClient client;
+
+    client.onopen    = []() { printf("connected\n"); };
+    client.onmessage = [](const std::string& msg) {
+        printf("recv: %s\n", msg.c_str());
+    };
+    client.onclose   = []() { printf("disconnected\n"); };
+
+    client.open("ws://127.0.0.1:8080/echo");
+    client.send("hello");
+
+    hv_sleep(3);
+    client.close();
+    return 0;
+}
+```
+
+---
+
+## Secure WebSocket (wss://)
+
+Enable TLS on the server:
+
+```cpp
+WebSocketServer server(&wss);
+hssl_ctx_opt_t opt;
+memset(&opt, 0, sizeof(opt));
+opt.crt_file = "cert.pem";
+opt.key_file = "key.pem";
+server.newSslCtx(&opt);
+server.setPort(0, 8443);   // 0 = no plain WS, 8443 = WSS
+server.run();
+```
+
+Connect from the client with a `wss://` URL:
+
+```cpp
+client.open("wss://localhost:8443/chat");
+```

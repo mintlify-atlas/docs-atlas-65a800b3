@@ -1,0 +1,675 @@
+---
+title: "Event Loop"
+description: "API reference for hloop_t (C) and EventLoop / EventLoopThread / EventLoopThreadPool (C++)."
+---
+
+The event loop is the central dispatcher in libhv. Every I/O handle, timer, and idle callback is registered on a loop. A loop runs on exactly one thread at a time.
+
+## C API — `hloop_t`
+
+### Loop flags
+
+Pass one or more of these flags to `hloop_new`:
+
+| Flag | Value | Description |
+|------|-------|-------------|
+| `HLOOP_FLAG_RUN_ONCE` | `0x00000001` | Process events once and return instead of looping forever. |
+| `HLOOP_FLAG_AUTO_FREE` | `0x00000002` | Free the loop automatically when it stops. Do **not** call `hloop_free` when this flag is set. |
+| `HLOOP_FLAG_QUIT_WHEN_NO_ACTIVE_EVENTS` | `0x00000004` | Exit the run loop when there are no active events remaining. |
+
+### `hloop_status_e`
+
+| Value | Description |
+|-------|-------------|
+| `HLOOP_STATUS_STOP` | Loop is not running (initial or after stop). |
+| `HLOOP_STATUS_RUNNING` | Loop is actively processing events. |
+| `HLOOP_STATUS_PAUSE` | Loop is suspended; resumes with `hloop_resume`. |
+| `HLOOP_STATUS_DESTROY` | Loop has been destroyed. |
+
+---
+
+### `hloop_new`
+
+```c
+hloop_t* hloop_new(int flags);
+```
+
+Allocate and initialize a new event loop.
+
+<ParamField path="flags" type="int">
+  Bitwise OR of `HLOOP_FLAG_*` constants. Defaults to `HLOOP_FLAG_AUTO_FREE`.
+</ParamField>
+
+**Returns** a pointer to the new `hloop_t`, or `NULL` on failure.
+
+---
+
+### `hloop_free`
+
+```c
+void hloop_free(hloop_t** pp);
+```
+
+Destroy a loop and set `*pp` to `NULL`.
+
+> **Warning** Do not call this when `HLOOP_FLAG_AUTO_FREE` is set — the loop frees itself on exit.
+
+<ParamField path="pp" type="hloop_t**">
+  Pointer to the loop pointer. Set to `NULL` after freeing.
+</ParamField>
+
+---
+
+### `hloop_run`
+
+```c
+int hloop_run(hloop_t* loop);
+```
+
+Run the event loop. Blocks until `hloop_stop` is called or no active events remain (if `HLOOP_FLAG_QUIT_WHEN_NO_ACTIVE_EVENTS` is set).
+
+<ParamField path="loop" type="hloop_t*">
+  The loop to run.
+</ParamField>
+
+**Returns** `0` on success.
+
+---
+
+### `hloop_stop`
+
+```c
+int hloop_stop(hloop_t* loop);
+```
+
+Signal the loop to stop.
+
+- Called from the **loop thread**: sets a flag; the loop exits on the next iteration.
+- Called from **another thread**: wakes the loop out of its blocking poll call. You should then join the loop thread to ensure a clean exit.
+
+<ParamField path="loop" type="hloop_t*">
+  The loop to stop.
+</ParamField>
+
+**Returns** `0` on success.
+
+---
+
+### `hloop_pause`
+
+```c
+int hloop_pause(hloop_t* loop);
+```
+
+Pause a running loop. The loop remains alive but stops processing events until `hloop_resume` is called.
+
+**Returns** `0` on success.
+
+---
+
+### `hloop_resume`
+
+```c
+int hloop_resume(hloop_t* loop);
+```
+
+Resume a paused loop.
+
+**Returns** `0` on success.
+
+---
+
+### `hloop_wakeup`
+
+```c
+int hloop_wakeup(hloop_t* loop);
+```
+
+Wake the loop up from a blocking poll system call. Thread-safe. Useful to interrupt the loop without stopping it.
+
+**Returns** `0` on success.
+
+---
+
+### `hloop_status`
+
+```c
+hloop_status_e hloop_status(hloop_t* loop);
+```
+
+Return the current status of the loop. See [`hloop_status_e`](#hloop_status_e).
+
+---
+
+### `hloop_process_events`
+
+```c
+int hloop_process_events(hloop_t* loop, int timeout_ms);
+```
+
+Process pending events once and return. Does **not** block longer than `timeout_ms`.
+
+<ParamField path="timeout_ms" type="int">
+  Maximum time to wait for events (milliseconds). `0` means return immediately. Defaults to `0`.
+</ParamField>
+
+**Returns** the number of events processed.
+
+---
+
+### Time functions
+
+```c
+void     hloop_update_time(hloop_t* loop);
+uint64_t hloop_now(hloop_t* loop);       // seconds
+uint64_t hloop_now_ms(hloop_t* loop);    // milliseconds
+uint64_t hloop_now_us(hloop_t* loop);    // microseconds
+uint64_t hloop_now_hrtime(hloop_t* loop); // high-resolution microseconds
+```
+
+`hloop_now_hrtime` uses a monotonic clock and is suitable for measuring intervals. The others reflect wall-clock time cached at the start of each loop iteration. Call `hloop_update_time` to refresh the cache manually.
+
+---
+
+### Loop metadata
+
+```c
+long     hloop_pid(hloop_t* loop);       // PID of the thread that called hloop_run
+long     hloop_tid(hloop_t* loop);       // TID of the thread that called hloop_run
+uint64_t hloop_count(hloop_t* loop);     // number of loop iterations so far
+uint32_t hloop_nios(hloop_t* loop);      // number of registered I/O handles
+uint32_t hloop_ntimers(hloop_t* loop);   // number of active timers
+uint32_t hloop_nidles(hloop_t* loop);    // number of idle callbacks
+uint32_t hloop_nactives(hloop_t* loop);  // total number of active events
+```
+
+---
+
+### `hloop_set_userdata` / `hloop_userdata`
+
+```c
+void  hloop_set_userdata(hloop_t* loop, void* userdata);
+void* hloop_userdata(hloop_t* loop);
+```
+
+Attach arbitrary data to a loop and retrieve it later. Useful for passing application state into callbacks.
+
+---
+
+### `hloop_post_event`
+
+```c
+void hloop_post_event(hloop_t* loop, hevent_t* ev);
+```
+
+Post a custom event to `loop` from **any thread**. The event's `cb` is called in the loop thread.
+
+<ParamField path="loop" type="hloop_t*">
+  Destination loop.
+</ParamField>
+<ParamField path="ev" type="hevent_t*">
+  Zeroed `hevent_t` with `event_type`, `cb`, and optionally `userdata` populated.
+</ParamField>
+
+**Example:**
+
+```c
+hevent_t ev;
+memset(&ev, 0, sizeof(hevent_t));
+ev.event_type = (hevent_type_e)(HEVENT_TYPE_CUSTOM + 1);
+ev.cb = my_custom_cb;
+ev.userdata = my_data;
+hloop_post_event(loop, &ev);
+```
+
+---
+
+### `hevent_type_e`
+
+| Value | Hex | Description |
+|-------|-----|-------------|
+| `HEVENT_TYPE_NONE` | `0x00000000` | No type. |
+| `HEVENT_TYPE_IO` | `0x00000001` | I/O handle event. |
+| `HEVENT_TYPE_TIMEOUT` | `0x00000010` | One-shot timeout. |
+| `HEVENT_TYPE_PERIOD` | `0x00000020` | Periodic (cron-like) timer. |
+| `HEVENT_TYPE_TIMER` | `0x00000030` | Alias: `TIMEOUT \| PERIOD`. |
+| `HEVENT_TYPE_IDLE` | `0x00000100` | Idle callback. |
+| `HEVENT_TYPE_SIGNAL` | `0x00000200` | Signal handler. |
+| `HEVENT_TYPE_CUSTOM` | `0x00000400` | User-defined events start here. |
+
+### Event priority constants
+
+| Constant | Value |
+|----------|-------|
+| `HEVENT_LOWEST_PRIORITY` | `-5` |
+| `HEVENT_LOW_PRIORITY` | `-3` |
+| `HEVENT_NORMAL_PRIORITY` | `0` |
+| `HEVENT_HIGH_PRIORITY` | `3` |
+| `HEVENT_HIGHEST_PRIORITY` | `5` |
+
+Set priority with `hevent_set_priority(ev, priority)` before the event fires.
+
+---
+
+## C++ API — `hv::EventLoop`
+
+`EventLoop` wraps `hloop_t` and adds timer management, thread-safe function dispatch, and JavaScript-style `setTimeout`/`setInterval` helpers. It inherits from `hv::Status`.
+
+```cpp
+#include "EventLoop.h"
+namespace hv { class EventLoop; }
+```
+
+### Constructor
+
+```cpp
+EventLoop(hloop_t* loop = NULL);
+```
+
+<ParamField path="loop" type="hloop_t*">
+  Existing `hloop_t` to wrap. When `NULL` (default), a new loop is created with `HLOOP_FLAG_AUTO_FREE`. When an existing loop is passed, the caller is responsible for its lifetime.
+</ParamField>
+
+---
+
+### `run`
+
+```cpp
+void run();
+```
+
+Run the event loop. Blocks the calling thread until the loop stops. Sets status to `kRunning` while active.
+
+---
+
+### `stop`
+
+```cpp
+void stop();
+```
+
+Stop the loop. Thread-safe. Sets status to `kStopping` and calls `hloop_stop` internally.
+
+---
+
+### `pause` / `resume`
+
+```cpp
+void pause();
+void resume();
+```
+
+Suspend and resume the loop. `pause` transitions status to `kPause`; `resume` returns it to `kRunning`.
+
+---
+
+### `isRunning` / `isPause`
+
+```cpp
+bool isRunning();
+bool isPause();
+```
+
+Convenience status checks inherited from `hv::Status`.
+
+---
+
+### `loop`
+
+```cpp
+hloop_t* loop();
+```
+
+Return the underlying `hloop_t` pointer. Use this to call C-level APIs directly.
+
+---
+
+### `tid`
+
+```cpp
+long tid();
+```
+
+Return the thread ID of the thread running this loop (delegates to `hloop_tid`).
+
+---
+
+### `isInLoopThread` / `assertInLoopThread`
+
+```cpp
+bool isInLoopThread();
+void assertInLoopThread();
+```
+
+`isInLoopThread` returns `true` when the calling thread is the loop thread. `assertInLoopThread` calls `assert(isInLoopThread())` — use it to validate thread affinity in debug builds.
+
+---
+
+### `runInLoop`
+
+```cpp
+void runInLoop(Functor fn);
+```
+
+Execute `fn` in the loop thread.
+
+- If the caller **is** the loop thread and the loop is running, `fn` is called immediately.
+- Otherwise, `fn` is queued via `queueInLoop`.
+
+<ParamField path="fn" type="std::function<void()>">
+  The function to execute.
+</ParamField>
+
+---
+
+### `queueInLoop`
+
+```cpp
+void queueInLoop(Functor fn);
+```
+
+Always post `fn` to the loop's event queue, even when called from the loop thread. The function is executed on the next loop iteration.
+
+<ParamField path="fn" type="std::function<void()>">
+  The function to queue.
+</ParamField>
+
+---
+
+### `postEvent`
+
+```cpp
+void postEvent(EventCallback cb);
+```
+
+Post a custom event callback. Thread-safe. The callback receives an `Event*` when invoked in the loop thread.
+
+<ParamField path="cb" type="std::function<void(Event*)>">
+  Callback to invoke in the loop thread.
+</ParamField>
+
+---
+
+### Timer methods
+
+See the [Timer](/api/timer) reference for full timer documentation.
+
+```cpp
+TimerID setTimer(int timeout_ms, TimerCallback cb,
+                 uint32_t repeat = INFINITE,
+                 TimerID timerID = INVALID_TIMER_ID);
+
+TimerID setTimerInLoop(int timeout_ms, TimerCallback cb,
+                       uint32_t repeat = INFINITE,
+                       TimerID timerID = INVALID_TIMER_ID);
+
+TimerID setTimeout(int timeout_ms, TimerCallback cb);
+TimerID setInterval(int interval_ms, TimerCallback cb);
+
+void killTimer(TimerID timerID);
+void resetTimer(TimerID timerID, int timeout_ms = 0);
+```
+
+| Method | Thread-safe | Fires |
+|--------|-------------|-------|
+| `setTimer` | No — must be called from loop thread | `repeat` times |
+| `setTimerInLoop` | Yes | `repeat` times |
+| `setTimeout` | Yes | Once |
+| `setInterval` | Yes | Forever |
+| `killTimer` | Yes | — |
+| `resetTimer` | Yes | — |
+
+---
+
+## C++ API — `hv::EventLoopThread`
+
+Runs an `EventLoop` on a dedicated background thread.
+
+```cpp
+#include "EventLoopThread.h"
+namespace hv { class EventLoopThread; }
+```
+
+### Constructor
+
+```cpp
+EventLoopThread(EventLoopPtr loop = NULL);
+```
+
+<ParamField path="loop" type="EventLoopPtr">
+  An existing `EventLoop` to run on the thread. When `NULL` (default), a new `EventLoop` is created.
+</ParamField>
+
+---
+
+### `start`
+
+```cpp
+void start(bool wait_thread_started = true,
+           Functor pre = Functor(),
+           Functor post = Functor());
+```
+
+Start the background thread and run the loop.
+
+<ParamField path="wait_thread_started" type="bool">
+  When `true` (default), blocks the caller until the loop has reached `kRunning` status.
+</ParamField>
+<ParamField path="pre" type="std::function<int()>">
+  Optional functor executed once the loop thread starts, inside the loop thread. Return non-zero to abort.
+</ParamField>
+<ParamField path="post" type="std::function<int()>">
+  Optional functor executed after the loop stops, inside the loop thread.
+</ParamField>
+
+---
+
+### `stop`
+
+```cpp
+void stop(bool wait_thread_stopped = false);
+```
+
+Stop the loop and optionally block until the thread exits. Thread-safe.
+
+<ParamField path="wait_thread_stopped" type="bool">
+  When `true`, blocks until the loop thread has fully stopped. Must not be called from the loop thread itself.
+</ParamField>
+
+---
+
+### `join`
+
+```cpp
+void join();
+```
+
+Join the background thread. The destructor calls this automatically if you forget.
+
+---
+
+### `loop`
+
+```cpp
+const EventLoopPtr& loop();
+```
+
+Return the `EventLoop` running on this thread.
+
+---
+
+### `isRunning`
+
+```cpp
+bool isRunning();
+```
+
+Return `true` if the underlying loop is in `kRunning` status.
+
+---
+
+## C++ API — `hv::EventLoopThreadPool`
+
+Manages a fixed pool of `EventLoopThread`s, each running its own loop.
+
+```cpp
+#include "EventLoopThreadPool.h"
+namespace hv { class EventLoopThreadPool; }
+```
+
+### Constructor
+
+```cpp
+EventLoopThreadPool(int thread_num = std::thread::hardware_concurrency());
+```
+
+<ParamField path="thread_num" type="int">
+  Number of threads (and loops) in the pool. Defaults to the hardware concurrency count.
+</ParamField>
+
+---
+
+### `setThreadNum`
+
+```cpp
+void setThreadNum(int num);
+```
+
+Set the number of threads before calling `start`. Has no effect after the pool has started.
+
+---
+
+### `start`
+
+```cpp
+void start(bool wait_threads_started = false,
+           std::function<void(const EventLoopPtr&)> pre = NULL,
+           std::function<void(const EventLoopPtr&)> post = NULL);
+```
+
+Start all threads in the pool.
+
+<ParamField path="wait_threads_started" type="bool">
+  When `true`, blocks until all threads reach `kRunning`.
+</ParamField>
+<ParamField path="pre" type="std::function<void(const EventLoopPtr&)>">
+  Called once per thread when it starts, receiving that thread's loop.
+</ParamField>
+<ParamField path="post" type="std::function<void(const EventLoopPtr&)>">
+  Called once per thread when it stops, receiving that thread's loop.
+</ParamField>
+
+---
+
+### `stop`
+
+```cpp
+void stop(bool wait_threads_stopped = false);
+```
+
+Stop all threads. Thread-safe.
+
+<ParamField path="wait_threads_stopped" type="bool">
+  When `true`, blocks until all threads have exited.
+</ParamField>
+
+---
+
+### `join`
+
+```cpp
+void join();
+```
+
+Join all background threads. Called automatically by the destructor.
+
+---
+
+### `nextLoop`
+
+```cpp
+EventLoopPtr nextLoop(load_balance_e lb = LB_RoundRobin);
+```
+
+Return the next loop according to the load-balancing strategy.
+
+<ParamField path="lb" type="load_balance_e">
+  Load-balancing algorithm. See table below.
+</ParamField>
+
+**Returns** an `EventLoopPtr`, or `NULL` if the pool has not been started.
+
+| `load_balance_e` | Description |
+|------------------|-------------|
+| `LB_RoundRobin` | Cycle through loops in order (default). |
+| `LB_Random` | Pick a loop at random. |
+| `LB_LeastConnections` | Pick the loop with the fewest active connections (`connectionNum`). |
+| `LB_IpHash` | (Not implemented in pool selection.) |
+| `LB_UrlHash` | (Not implemented in pool selection.) |
+
+---
+
+### `loop`
+
+```cpp
+EventLoopPtr loop(int idx = -1);
+```
+
+Return the loop at index `idx`. When `idx` is `-1` or out of range, returns `nextLoop()`.
+
+---
+
+### `threadNum`
+
+```cpp
+int threadNum();
+```
+
+Return the configured number of threads.
+
+---
+
+## Complete example
+
+<CodeGroup>
+```c C
+#include "hloop.h"
+#include <stdio.h>
+
+static void on_timer(htimer_t* timer) {
+    hloop_t* loop = hevent_loop(timer);
+    printf("tick — now=%llu ms\n", (unsigned long long)hloop_now_ms(loop));
+}
+
+int main(void) {
+    hloop_t* loop = hloop_new(HLOOP_FLAG_AUTO_FREE);
+    htimer_add(loop, on_timer, 1000, INFINITE);
+    hloop_run(loop);
+    return 0;
+}
+```
+
+```cpp C++
+#include "EventLoop.h"
+#include "EventLoopThread.h"
+#include <iostream>
+
+int main() {
+    auto loop = std::make_shared<hv::EventLoop>();
+
+    loop->setInterval(1000, [&](hv::TimerID id) {
+        std::cout << "tick — now=" << loop->loop()
+                  // hloop_now_ms via underlying hloop_t
+                  << "\n";
+    });
+
+    hv::EventLoopThread t(loop);
+    t.start();
+
+    // ... do other work in main thread ...
+
+    t.stop(true);
+    return 0;
+}
+```
+</CodeGroup>

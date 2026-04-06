@@ -1,0 +1,507 @@
+---
+title: UDP
+description: Complete guide to UDP networking in libhv — server and client setup in C and C++, broadcast, and reliable UDP with KCP (RUDP).
+---
+
+libhv provides first-class UDP support with the same event-loop model used for TCP. Because UDP is connectionless, the read callback receives the peer address on every datagram, and `hio_sendto` / `hio_write` accept an optional destination address.
+
+## UDP server
+
+<Tabs>
+  <Tab title="C">
+    <Steps>
+      <Step title="Create the loop and bind a port">
+        ```c
+        #include "hloop.h"
+        #include "hsocket.h"
+
+        static void on_recvfrom(hio_t* io, void* buf, int readbytes) {
+            char localaddr[SOCKADDR_STRLEN] = {};
+            char peeraddr[SOCKADDR_STRLEN]  = {};
+            printf("[%s] <=> [%s] %.*s\n",
+                   SOCKADDR_STR(hio_localaddr(io), localaddr),
+                   SOCKADDR_STR(hio_peeraddr(io),  peeraddr),
+                   readbytes, (char*)buf);
+
+            // Echo back to the sender (peeraddr is set automatically)
+            hio_write(io, buf, readbytes);
+        }
+
+        int main() {
+            hloop_t* loop = hloop_new(0);
+
+            hio_t* io = hloop_create_udp_server(loop, "0.0.0.0", 8080);
+            if (io == NULL) return -1;
+
+            hio_setcb_read(io, on_recvfrom);
+            hio_read(io); // start receiving
+
+            hloop_run(loop);
+            hloop_free(&loop);
+            return 0;
+        }
+        ```
+      </Step>
+    </Steps>
+
+    **Complete example from `udp_echo_server.c`:**
+
+    ```c
+    #include "hloop.h"
+    #include "hsocket.h"
+
+    static void on_recvfrom(hio_t* io, void* buf, int readbytes) {
+        printf("on_recvfrom fd=%d readbytes=%d\n", hio_fd(io), readbytes);
+        char localaddrstr[SOCKADDR_STRLEN] = {};
+        char peeraddrstr[SOCKADDR_STRLEN]  = {};
+        printf("[%s] <=> [%s]\n",
+               SOCKADDR_STR(hio_localaddr(io), localaddrstr),
+               SOCKADDR_STR(hio_peeraddr(io),  peeraddrstr));
+
+        printf("< %.*s", readbytes, (char*)buf);
+        hio_write(io, buf, readbytes); // echo
+    }
+
+    int main(int argc, char** argv) {
+        int port = atoi(argv[1]);
+        hloop_t* loop = hloop_new(0);
+        hio_t* io = hloop_create_udp_server(loop, "0.0.0.0", port);
+        if (io == NULL) return -1;
+        hio_setcb_read(io, on_recvfrom);
+        hio_read(io);
+        hloop_run(loop);
+        hloop_free(&loop);
+        return 0;
+    }
+    ```
+  </Tab>
+
+  <Tab title="C++">
+    `hv::UdpServer` wraps `hloop_create_udp_server` and runs the loop on a background thread.
+
+    <Steps>
+      <Step title="Create and bind">
+        ```cpp
+        #include "UdpServer.h"
+        using namespace hv;
+
+        UdpServer srv;
+        int bindfd = srv.createsocket(8080); // binds "0.0.0.0":8080
+        if (bindfd < 0) return -1;
+        printf("bindfd=%d\n", bindfd);
+        ```
+      </Step>
+
+      <Step title="Set the message callback">
+        ```cpp
+        srv.onMessage = [](const SocketChannelPtr& channel, Buffer* buf) {
+            printf("< %.*s\n", (int)buf->size(), (char*)buf->data());
+            channel->write(buf); // echo back to sender
+        };
+        ```
+      </Step>
+
+      <Step title="Start">
+        ```cpp
+        srv.start(); // launches a background thread
+        ```
+      </Step>
+    </Steps>
+
+    **Full example from `UdpServer_test.cpp`:**
+
+    ```cpp
+    #include <iostream>
+    #include "UdpServer.h"
+    using namespace hv;
+
+    int main(int argc, char* argv[]) {
+        int port = atoi(argv[1]);
+
+        UdpServer srv;
+        int bindfd = srv.createsocket(port);
+        if (bindfd < 0) return -1;
+        printf("server bind on port %d, bindfd=%d ...\n", port, bindfd);
+
+        srv.onMessage = [](const SocketChannelPtr& channel, Buffer* buf) {
+            printf("< %.*s\n", (int)buf->size(), (char*)buf->data());
+            channel->write(buf); // echo
+        };
+
+        srv.start();
+
+        std::string str;
+        while (std::getline(std::cin, str)) {
+            if (str == "stop") { srv.stop(); break; }
+            srv.sendto(str); // sendto last peer
+        }
+        return 0;
+    }
+    ```
+
+    <Note>
+      Unlike TCP, there is no `onConnection` callback for UDP because the protocol is connectionless. The `channel` inside `onMessage` carries the peer address for each individual datagram.
+    </Note>
+  </Tab>
+</Tabs>
+
+## UDP client
+
+<Tabs>
+  <Tab title="C">
+    `hloop_create_udp_client` creates a UDP socket and sets the default peer address so that `hio_write` sends to that address without requiring an explicit `sendto` address each time.
+
+    ```c
+    #include "hloop.h"
+
+    static void on_recvfrom(hio_t* io, void* buf, int readbytes) {
+        printf("< %.*s\n", readbytes, (char*)buf);
+    }
+
+    int main() {
+        hloop_t* loop = hloop_new(0);
+
+        hio_t* io = hloop_create_udp_client(loop, "127.0.0.1", 8080);
+        if (io == NULL) return -1;
+
+        hio_setcb_read(io, on_recvfrom);
+        hio_read(io);
+
+        // Send a datagram
+        hio_write(io, "hello\n", 6);
+
+        hloop_run(loop);
+        hloop_free(&loop);
+        return 0;
+    }
+    ```
+  </Tab>
+
+  <Tab title="C++">
+    `hv::UdpClient` runs its own `EventLoop` on a background thread and exposes a `sendto` method.
+
+    <Steps>
+      <Step title="Create and connect">
+        ```cpp
+        #include "UdpClient.h"
+        using namespace hv;
+
+        UdpClient cli;
+        int sockfd = cli.createsocket(8080, "127.0.0.1");
+        if (sockfd < 0) return -1;
+        ```
+      </Step>
+
+      <Step title="Set message callback">
+        ```cpp
+        cli.onMessage = [](const SocketChannelPtr& channel, Buffer* buf) {
+            printf("< %.*s\n", (int)buf->size(), (char*)buf->data());
+        };
+        ```
+      </Step>
+
+      <Step title="Start and send">
+        ```cpp
+        cli.start();
+
+        // Send every 3 s using the loop timer
+        cli.loop()->setInterval(3000, [&cli](TimerID id) {
+            cli.sendto("ping\n");
+        });
+        ```
+      </Step>
+    </Steps>
+
+    **Full example from `UdpClient_test.cpp`:**
+
+    ```cpp
+    #include <iostream>
+    #include "UdpClient.h"
+    #include "htime.h"
+    using namespace hv;
+
+    int main(int argc, char* argv[]) {
+        int port = atoi(argv[1]);
+        const char* host = argc > 2 ? argv[2] : "127.0.0.1";
+
+        UdpClient cli;
+        int sockfd = cli.createsocket(port, host);
+        if (sockfd < 0) return -1;
+        printf("client sendto port %d, sockfd=%d ...\n", port, sockfd);
+
+        cli.onMessage = [](const SocketChannelPtr& channel, Buffer* buf) {
+            printf("< %.*s\n", (int)buf->size(), (char*)buf->data());
+        };
+        cli.start();
+
+        // Send a timestamp every 3 s
+        cli.loop()->setInterval(3000, [&cli](TimerID id) {
+            char str[DATETIME_FMT_BUFLEN] = {};
+            datetime_fmt(&datetime_now(), str);
+            cli.sendto(str);
+        });
+
+        std::string str;
+        while (std::getline(std::cin, str)) {
+            if (str == "stop") { cli.stop(); break; }
+            cli.sendto(str);
+        }
+        return 0;
+    }
+    ```
+  </Tab>
+</Tabs>
+
+## Sending to a specific address
+
+When the server receives from multiple peers it must reply to the correct address. libhv sets `hio_peeraddr` automatically for each datagram; pass it explicitly to `hio_sendto` if you need to send to a different address:
+
+```c
+// C: reply to an arbitrary address
+struct sockaddr_in dest;
+memset(&dest, 0, sizeof(dest));
+dest.sin_family = AF_INET;
+inet_pton(AF_INET, "192.168.1.10", &dest.sin_addr);
+dest.sin_port = htons(9000);
+hio_sendto(io, buf, len, (struct sockaddr*)&dest);
+```
+
+```cpp
+// C++: UdpServer / UdpClient
+srv.sendto(data, size, peer_sockaddr);
+cli.sendto(data, size, peer_sockaddr);
+```
+
+## UDP broadcast
+
+To broadcast to all hosts on the local subnet, use an address ending in `.255` (e.g. `192.168.1.255`) or the global broadcast address `255.255.255.255`. libhv detects the `.255` suffix and enables `SO_BROADCAST` automatically in `UdpClient::createsocket`.
+
+```cpp
+UdpClient cli;
+// Automatically enables SO_BROADCAST because of the .255 suffix
+cli.createsocket(8080, "255.255.255.255");
+cli.start();
+cli.sendto("hello everyone!\n");
+```
+
+In C, enable broadcast manually:
+
+```c
+#include "hsocket.h"
+
+int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+udp_broadcast(sockfd, 1); // sets SO_BROADCAST
+
+hio_t* io = hio_get(loop, sockfd);
+hio_set_type(io, HIO_TYPE_UDP);
+
+// Set the broadcast destination
+sockaddr_u dest;
+sockaddr_set_ipport(&dest, "255.255.255.255", 8080);
+hio_set_peeraddr(io, &dest.sa, sizeof(dest));
+
+hio_write(io, "hello\n", 6);
+```
+
+## UDP proxy server
+
+`hio_setup_udp_upstream` wires a server-side socket to an upstream UDP endpoint, forwarding all datagrams in both directions.
+
+```c
+// udp_proxy_server.c
+#include "hloop.h"
+
+int main(int argc, char** argv) {
+    int proxy_port   = atoi(argv[1]);         // e.g. 2222
+    // argv[2] = "127.0.0.1:8080"
+    const char* backend_host = "127.0.0.1";
+    int         backend_port = 8080;
+
+    hloop_t* loop = hloop_new(0);
+
+    hio_t* io = hloop_create_udp_server(loop, "0.0.0.0", proxy_port);
+    if (io == NULL) return -1;
+
+    hio_t* upstream = hio_setup_udp_upstream(io, backend_host, backend_port);
+    if (upstream == NULL) return -1;
+
+    hloop_run(loop);
+    hloop_free(&loop);
+    return 0;
+}
+```
+
+Run it:
+
+```bash
+bin/udp_echo_server 8080          # backend
+bin/udp_proxy_server 2222 127.0.0.1:8080
+nc -u 127.0.0.1 2222              # client → proxy → backend
+```
+
+## KCP / RUDP (reliable UDP)
+
+<Note>
+KCP support requires building libhv with the `WITH_KCP` option:
+
+```bash
+./configure --with-kcp && make clean && make
+```
+
+Without this flag, all `#if WITH_KCP` blocks are compiled out and the `hio_set_kcp` / `kcp_setting_t` API is unavailable.
+</Note>
+
+KCP is a reliable, ordered, low-latency ARQ (Automatic Repeat reQuest) protocol that runs on top of UDP. It trades bandwidth for reduced latency compared to TCP and is useful for real-time applications such as games, live video streaming, and remote desktop.
+
+### When to use KCP vs plain UDP vs TCP
+
+| Protocol | Ordered | Reliable | Latency | Bandwidth overhead |
+|---|---|---|---|---|
+| UDP | No | No | Lowest | None |
+| KCP | Yes | Yes | Low | ~10–20 % more than TCP |
+| TCP | Yes | Yes | Higher (Nagle + retransmit) | OS-managed |
+
+Use KCP when you need reliability **and** lower latency than TCP, or when you need to tune retransmit behaviour (e.g. disable Nagle's algorithm, reduce intervals).
+
+### KCP server (C)
+
+```c
+#include "hloop.h"
+#include "hsocket.h"
+
+static void on_recvfrom(hio_t* io, void* buf, int readbytes) {
+    printf("< %.*s", readbytes, (char*)buf);
+    hio_write(io, buf, readbytes); // echo
+}
+
+int main(int argc, char** argv) {
+    int port = atoi(argv[1]);
+    hloop_t* loop = hloop_new(0);
+    hio_t* io = hloop_create_udp_server(loop, "0.0.0.0", port);
+    if (io == NULL) return -1;
+
+    // Enable KCP with default settings (normal mode)
+    hio_set_kcp(io, NULL);
+
+    hio_setcb_read(io, on_recvfrom);
+    hio_read(io);
+    hloop_run(loop);
+    hloop_free(&loop);
+    return 0;
+}
+```
+
+### KCP server (C++)
+
+```cpp
+#include "UdpServer.h"
+using namespace hv;
+
+UdpServer srv;
+srv.createsocket(8080);
+
+srv.onMessage = [](const SocketChannelPtr& channel, Buffer* buf) {
+    printf("< %.*s\n", (int)buf->size(), (char*)buf->data());
+    channel->write(buf);
+};
+
+// Enable KCP (fast mode)
+kcp_setting_t kcp;
+kcp_setting_init_with_fast_mode(&kcp);
+srv.setKcp(&kcp);
+
+srv.start();
+```
+
+### KCP performance presets
+
+libhv ships four convenience initializers for `kcp_setting_t`:
+
+```c
+kcp_setting_t kcp;
+
+// Normal: lower bandwidth, higher latency
+kcp_setting_init_with_normal_mode(&kcp);
+// nodelay=0  interval=40  fastresend=0  nocwnd=0
+
+// Fast: balanced
+kcp_setting_init_with_fast_mode(&kcp);
+// nodelay=0  interval=30  fastresend=2  nocwnd=1
+
+// Fast2: lower latency
+kcp_setting_init_with_fast2_mode(&kcp);
+// nodelay=1  interval=20  fastresend=2  nocwnd=1
+
+// Fast3: lowest latency (highest bandwidth overhead)
+kcp_setting_init_with_fast3_mode(&kcp);
+// nodelay=1  interval=10  fastresend=2  nocwnd=1
+```
+
+Pass a preset (or a manually-configured `kcp_setting_t`) to `hio_set_kcp`:
+
+```c
+kcp_setting_t kcp;
+kcp_setting_init_with_fast2_mode(&kcp);
+kcp.mtu             = 1400;
+kcp.update_interval = 10; // ms
+hio_set_kcp(io, &kcp);
+```
+
+### Closing a KCP peer
+
+Because KCP multiplexes virtual connections over a single UDP socket, use `hio_close_rudp` instead of `hio_close` to close an individual peer without destroying the listening socket:
+
+```c
+// Close the KCP session with peeraddr
+hio_close_rudp(io, hio_peeraddr(io));
+```
+
+In `udp_echo_server.c`:
+
+```c
+if (strncmp(str, "CLOSE", 5) == 0) {
+    hio_close_rudp(io, hio_peeraddr(io));
+}
+```
+
+## Combining UDP server + timer
+
+A common pattern is to use the event loop's timer to send periodic datagrams from the server:
+
+```cpp
+#include "UdpServer.h"
+using namespace hv;
+
+UdpServer srv;
+srv.createsocket(8080);
+srv.onMessage = [](const SocketChannelPtr& ch, Buffer* buf) {
+    ch->write(buf); // echo
+};
+srv.start();
+
+// Every 5 s, send a heartbeat to the last known peer
+srv.loop()->setInterval(5000, [&srv](TimerID id) {
+    srv.sendto("HEARTBEAT\n");
+});
+```
+
+## API quick reference
+
+| Function / Method | Description |
+|---|---|
+| `hloop_create_udp_server(loop, host, port)` | Create and bind a UDP server socket |
+| `hloop_create_udp_client(loop, host, port)` | Create a UDP socket aimed at a remote address |
+| `hio_setcb_read(io, cb)` | Set datagram receive callback |
+| `hio_read(io)` | Start receiving datagrams |
+| `hio_write(io, buf, len)` | Send to the current `peeraddr` |
+| `hio_sendto(io, buf, len, addr)` | Send to an explicit address |
+| `hio_setup_udp_upstream(io, host, port)` | Proxy all traffic to/from an upstream UDP endpoint |
+| `hio_set_kcp(io, setting)` | Enable KCP on an existing UDP `hio_t` (`WITH_KCP` only) |
+| `hio_close_rudp(io, peeraddr)` | Close a KCP virtual connection (`WITH_KCP` only) |
+| `UdpServer::createsocket(port)` | C++: bind a port |
+| `UdpServer::start()` | C++: start server on background thread |
+| `UdpServer::sendto(data, size, addr)` | C++: thread-safe send |
+| `UdpServer::setKcp(setting)` | C++: enable KCP (`WITH_KCP` only) |
+| `UdpClient::createsocket(port, host)` | C++: create client socket (auto-enables broadcast for `.255`) |
+| `UdpClient::start()` | C++: start receiving on background thread |
+| `UdpClient::sendto(str)` | C++: thread-safe send |

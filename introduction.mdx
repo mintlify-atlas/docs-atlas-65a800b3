@@ -1,0 +1,123 @@
+---
+title: 'Introduction'
+description: 'libhv is a cross-platform C/C++ network library that provides an event loop with non-blocking I/O, timers, TCP/UDP, HTTP, WebSocket, and MQTT — with a simpler API than libevent, libev, or libuv.'
+---
+
+## What is libhv?
+
+libhv is an open-source C/C++ network library designed for building high-performance, event-driven network applications. Like `libevent`, `libev`, and `libuv`, it provides a non-blocking event loop at its core — but it goes further by bundling higher-level protocol support (HTTP/1.x, HTTP/2, WebSocket, MQTT) and a clean C++ wrapper layer (`evpp`) directly in the same library.
+
+The result is a single dependency that handles everything from raw TCP sockets up to REST API servers and WebSocket services, without needing separate libraries for each protocol layer.
+
+<Note>
+libhv is licensed under the **BSD-3-Clause** license. Source code and issue tracker are on [GitHub](https://github.com/ithewei/libhv).
+</Note>
+
+---
+
+## Why libhv instead of libevent, libuv, or Asio?
+
+| | libevent | libuv | Asio (Boost) | **libhv** |
+|---|---|---|---|---|
+| Language | C | C | C++ | **C and C++** |
+| HTTP built-in | Partial | No | No | **Yes (full)** |
+| WebSocket | No | No | No | **Yes** |
+| MQTT | No | No | No | **Yes** |
+| SSL/TLS | Via callbacks | Via callbacks | Via Asio SSL | **Via OpenSSL / GnuTLS / mbedTLS** |
+| C++ high-level wrappers | No | No | Yes (complex) | **Yes (`evpp`)** |
+| Requests-style HTTP client | No | No | No | **Yes** |
+
+libhv is the right choice when you want:
+- A **single library** covering the full networking stack from event loop to HTTP server.
+- Both a **low-level C API** for maximum control and a **high-level C++ API** for rapid development.
+- **Cross-platform** support without platform-specific code in your application.
+- **Competitive throughput** — benchmarks show libhv achieving ~215 MB/s on a TCP echo workload, outperforming libevent (~157 MB/s) and libuv (~156 MB/s).
+
+---
+
+## Key features
+
+<CardGroup cols={2}>
+  <Card title="Cross-platform" icon="globe">
+    Runs on Linux, Windows, macOS, Android, iOS, BSD, and Solaris. Tested continuously on all major platforms via CI.
+  </Card>
+  <Card title="High-performance event loop" icon="bolt">
+    Non-blocking I/O with support for IO events, timers, idle callbacks, custom events, and signal handling — all in a single thread-safe loop.
+  </Card>
+  <Card title="TCP / UDP" icon="network-wired">
+    Full client/server/proxy support. TCP extras include heartbeat, auto-reconnect, upstream routing, multi-thread-safe write/close, and built-in unpacking modes (FixedLength, Delimiter, LengthField).
+  </Card>
+  <Card title="HTTP client and server" icon="server">
+    HTTP/1.x and HTTP/2 (via nghttp2), gRPC, HTTPS. Server supports static file serving, directory listing, forward/reverse proxy, sync and async handlers, RESTful routing, middleware, keep-alive, chunked transfer, and SSE.
+  </Card>
+  <Card title="WebSocket" icon="plug">
+    WebSocket client and server with the same event-callback model as TCP. Supports auto-reconnect on the client side with configurable backoff.
+  </Card>
+  <Card title="SSL / TLS" icon="lock">
+    Pluggable TLS backends: OpenSSL, GnuTLS, or mbedTLS. Enable with a single compile flag — the rest of the API is unchanged.
+  </Card>
+  <Card title="MQTT client" icon="satellite-dish">
+    Built-in MQTT client support (enable with `WITH_MQTT`). No external broker library required.
+  </Card>
+  <Card title="RUDP via KCP" icon="signal">
+    Optional reliable UDP layer using the KCP algorithm. Enable with `WITH_KCP` for latency-sensitive applications.
+  </Card>
+</CardGroup>
+
+---
+
+## Architecture overview
+
+libhv is layered so you can work at whatever level suits your application:
+
+```
+┌─────────────────────────────────────────────────────────┐
+│         High-level C++ API  (evpp / http / mqtt)        │
+│  TcpServer  TcpClient  HttpServer  WebSocketServer ...  │
+├─────────────────────────────────────────────────────────┤
+│              Mid-level C I/O API  (hloop / hio)         │
+│  hloop_create_tcp_server  hio_read  hio_write ...       │
+├─────────────────────────────────────────────────────────┤
+│                 Core event loop  (hloop_t)              │
+│  IO events · timers · idle · custom events · signals   │
+├─────────────────────────────────────────────────────────┤
+│           Platform back-ends (selected at compile time) │
+│       epoll · kqueue · IOCP (wepoll) · poll · select    │
+└─────────────────────────────────────────────────────────┘
+```
+
+**`hloop_t` (event loop)** — the engine. Every thread that does I/O owns one loop. You create it with `hloop_new()`, register I/O handles and timers, then call `hloop_run()`.
+
+**`hio_t` (I/O handle)** — represents a file descriptor managed by the loop. Callbacks like `on_accept`, `on_recv`, and `on_close` are wired to an `hio_t`.
+
+**`evpp` C++ wrappers** — `TcpServer`, `TcpClient`, `UdpServer`, `EventLoop`, `EventLoopThread`, etc. These wrap the C API with `std::function` callbacks, RAII lifetime management, and thread-pool support, so you rarely need to touch `hloop_t` directly.
+
+**HTTP / WebSocket / MQTT layers** — built on top of `evpp`, providing `HttpServer`, `HttpClient`, `WebSocketServer`, `WebSocketClient`, and `MqttClient` with protocol-specific callback models.
+
+<Tip>
+Start with the C++ `evpp` layer unless you need fine-grained control over the event loop or are writing a pure-C application. The C API is always available underneath.
+</Tip>
+
+---
+
+## Platform support
+
+| Platform | Architecture | Status |
+|---|---|---|
+| Linux | x86\_64, arm, arm64 | Supported |
+| Windows | x86\_64 | Supported (IOCP via wepoll) |
+| macOS | x86\_64, arm64 | Supported |
+| Android | arm64-v8a, armeabi-v7a | Supported |
+| iOS | arm64 | Supported (static library only) |
+| BSD | x86\_64 | Supported |
+| Solaris | x86\_64 | Supported |
+
+Cross-compilation for ARM Linux, Android NDK, mingw (Windows), and iOS is covered in the [Installation](/installation) guide.
+
+---
+
+## License
+
+libhv is distributed under the **BSD-3-Clause** license. You may use it in commercial and open-source projects without restriction, provided the copyright notice and license text are retained.
+
+Source code: [https://github.com/ithewei/libhv](https://github.com/ithewei/libhv)

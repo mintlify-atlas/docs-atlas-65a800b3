@@ -1,0 +1,375 @@
+---
+title: 'Installation'
+description: 'Build and install libhv from source using Makefile, CMake, Bazel, vcpkg, or xmake — with options for SSL, HTTP/2, cross-compilation, and more.'
+---
+
+## Prerequisites
+
+| Requirement | Minimum version |
+|---|---|
+| C standard | C99 |
+| C++ standard | C++11 |
+| GCC | 4.8+ |
+| MSVC | 2015 (VS 14) or later |
+| CMake (if used) | 3.6+ |
+
+No mandatory external dependencies are required for a basic build. Optional features like SSL/TLS, HTTP/2, and KCP each pull in their own libraries, described in the [Optional features](#optional-features) section below.
+
+---
+
+## Build methods
+
+<Tabs>
+  <Tab title="Makefile">
+
+The Makefile build uses an `autoconf`-style `./configure` script. It is the most flexible option and supports all compile-time options from `config.ini`.
+
+<Steps>
+  <Step title="Clone the repository">
+    ```bash
+    git clone https://github.com/ithewei/libhv.git
+    cd libhv
+    ```
+  </Step>
+  <Step title="Configure">
+    Run `./configure` with any options you need (see [Optional features](#optional-features) for the full list):
+    ```bash
+    ./configure
+    # or with SSL support:
+    ./configure --with-openssl
+    ```
+    To see all available flags:
+    ```bash
+    ./configure --help
+    ```
+  </Step>
+  <Step title="Build">
+    ```bash
+    make
+    # build only the library (no examples):
+    make libhv
+    ```
+  </Step>
+  <Step title="Install">
+    ```bash
+    sudo make install
+    ```
+    This installs headers to `/usr/local/include/hv` and libraries to `/usr/local/lib`. Change `PREFIX` in `config.ini` or pass `PREFIX=/your/path` to override.
+  </Step>
+</Steps>
+
+  </Tab>
+  <Tab title="CMake">
+
+CMake is the recommended build system for integration into existing CMake projects and for cross-compilation.
+
+<Steps>
+  <Step title="Clone the repository">
+    ```bash
+    git clone https://github.com/ithewei/libhv.git
+    cd libhv
+    ```
+  </Step>
+  <Step title="Configure">
+    ```bash
+    mkdir build
+    cd build
+    cmake ..
+    # or with SSL support:
+    cmake .. -DWITH_OPENSSL=ON
+    ```
+  </Step>
+  <Step title="Build">
+    ```bash
+    cmake --build .
+    ```
+  </Step>
+  <Step title="Install (optional)">
+    ```bash
+    sudo cmake --install .
+    ```
+  </Step>
+</Steps>
+
+Key CMake options mirror the Makefile configure flags. The most commonly used ones are listed in the [CMake options reference](#cmake-options-reference) below.
+
+  </Tab>
+  <Tab title="vcpkg">
+
+<Steps>
+  <Step title="Install via vcpkg">
+    ```bash
+    vcpkg install libhv
+    ```
+  </Step>
+  <Step title="Integrate with your project">
+    Add the vcpkg toolchain file to your CMake project:
+    ```bash
+    cmake .. -DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake
+    ```
+    Then link normally with `find_package(libhv)` or `target_link_libraries(myapp hv)`.
+  </Step>
+</Steps>
+
+  </Tab>
+  <Tab title="xmake">
+
+```bash
+xrepo install libhv
+```
+
+Then add to your `xmake.lua`:
+```lua
+add_requires("libhv")
+target("myapp")
+    add_packages("libhv")
+```
+
+  </Tab>
+  <Tab title="Bazel">
+
+```bash
+bazel build libhv
+```
+
+Options are configured via `.bazelrc`. Refer to the [`.bazelrc`](https://github.com/ithewei/libhv/blob/master/.bazelrc) file in the repository root.
+
+  </Tab>
+</Tabs>
+
+---
+
+## Platform-specific notes
+
+<Tabs>
+  <Tab title="Linux / macOS / BSD">
+
+Use the Makefile or CMake build. Both work out of the box. On Linux, `epoll` is used automatically; on macOS/BSD, `kqueue` is selected.
+
+```bash
+./configure
+make
+sudo make install
+```
+
+  </Tab>
+  <Tab title="Windows (Visual Studio)">
+
+Use CMake to generate a Visual Studio solution. IOCP is enabled automatically on Windows via the bundled `wepoll` implementation.
+
+```bash
+mkdir win64
+cd win64
+
+# Visual Studio 2017
+cmake .. -G "Visual Studio 15 2017 Win64"
+
+# Visual Studio 2019
+cmake .. -G "Visual Studio 16 2019" -A x64
+
+# Visual Studio 2022
+cmake .. -G "Visual Studio 17 2022" -A x64
+
+cmake --build .
+```
+
+  </Tab>
+  <Tab title="Cross-compile (ARM)">
+
+<CodeGroup>
+
+```bash Makefile
+sudo apt install gcc-arm-linux-gnueabi g++-arm-linux-gnueabi
+export CROSS_COMPILE=arm-linux-gnueabi-
+./configure
+make clean
+make libhv
+```
+
+```bash CMake
+mkdir build && cd build
+cmake .. \
+  -DCMAKE_C_COMPILER=arm-linux-gnueabi-gcc \
+  -DCMAKE_CXX_COMPILER=arm-linux-gnueabi-g++
+cmake --build . --target libhv libhv_static
+```
+
+</CodeGroup>
+
+  </Tab>
+  <Tab title="Android (NDK)">
+
+Download the Android NDK from [developer.android.com/ndk/downloads](https://developer.android.com/ndk/downloads) and set `ANDROID_NDK_ROOT`:
+
+```bash
+export ANDROID_NDK_ROOT=~/Downloads/android-ndk-r21b
+mkdir build && cd build
+cmake .. \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI="arm64-v8a" \
+  -DANDROID_PLATFORM=android-21
+cmake --build . --target hv --config Release
+```
+
+  </Tab>
+  <Tab title="iOS">
+
+Builds a static library only (`BUILD_SHARED` is forced off on iOS).
+
+```bash
+mkdir build && cd build
+cmake .. \
+  -G Xcode \
+  -DCMAKE_TOOLCHAIN_FILE=../cmake/ios.toolchain.cmake \
+  -DPLATFORM=OS64 \
+  -DARCHS="arm64" \
+  -DDEPLOYMENT_TARGET=9.0
+cmake --build . --target hv_static --config Release
+```
+
+  </Tab>
+  <Tab title="mingw (Windows cross)">
+
+```bash
+sudo apt install mingw-w64
+export CROSS_COMPILE=x86_64-w64-mingw32-
+./configure
+make clean
+make libhv
+```
+
+For 32-bit, use `i686-w64-mingw32-` instead.
+
+  </Tab>
+</Tabs>
+
+---
+
+## Optional features
+
+Pass these flags to `./configure` (Makefile) or as `-D` options to `cmake ..` (CMake).
+
+### SSL / TLS
+
+Enabling SSL/TLS adds HTTPS, WSS, and secure TCP support. Only one backend is needed.
+
+<CodeGroup>
+
+```bash OpenSSL (Makefile)
+sudo apt install openssl libssl-dev  # Ubuntu/Debian
+./configure --with-openssl
+make clean && make
+```
+
+```bash OpenSSL (CMake)
+cmake .. -DWITH_OPENSSL=ON
+cmake --build .
+```
+
+```bash GnuTLS (CMake)
+cmake .. -DWITH_GNUTLS=ON
+cmake --build .
+```
+
+```bash mbedTLS (CMake)
+cmake .. -DWITH_MBEDTLS=ON
+cmake --build .
+```
+
+</CodeGroup>
+
+<Tip>
+After enabling SSL, the HTTP server automatically listens on both plain HTTP and HTTPS. No application code changes are needed — just configure certificate paths via `hssl_ctx_opt_t`.
+</Tip>
+
+### HTTP/2
+
+```bash
+sudo apt install libnghttp2-dev  # Ubuntu/Debian
+./configure --with-nghttp2
+make clean && make
+```
+
+Or with CMake: `-DWITH_NGHTTP2=ON`
+
+### MQTT
+
+```bash
+./configure --with-mqtt
+make clean && make
+```
+
+Or with CMake: `-DWITH_MQTT=ON`
+
+### KCP (reliable UDP)
+
+```bash
+./configure --with-kcp
+make clean && make
+```
+
+Or with CMake: `-DWITH_KCP=ON`
+
+### Compile without C++ (pure C library)
+
+```bash
+./configure --without-evpp
+make clean && make libhv
+```
+
+This omits the `evpp` C++ wrappers, HTTP server/client, and WebSocket layers. Only the core C event loop and I/O API are compiled.
+
+---
+
+## CMake options reference
+
+| Option | Default | Description |
+|---|---|---|
+| `BUILD_SHARED` | `ON` | Build shared library (`libhv.so` / `hv.dll`) |
+| `BUILD_STATIC` | `ON` | Build static library (`libhv.a` / `hv.lib`) |
+| `BUILD_EXAMPLES` | `ON` | Build example programs |
+| `BUILD_UNITTEST` | `OFF` | Build unit tests |
+| `WITH_EVPP` | `ON` | Compile C++ `evpp` wrappers |
+| `WITH_HTTP` | `ON` | Compile HTTP support |
+| `WITH_HTTP_SERVER` | `ON` | Compile HTTP server |
+| `WITH_HTTP_CLIENT` | `ON` | Compile HTTP client |
+| `WITH_MQTT` | `OFF` | Compile MQTT client |
+| `WITH_OPENSSL` | `OFF` | Link against OpenSSL for SSL/TLS |
+| `WITH_GNUTLS` | `OFF` | Link against GnuTLS for SSL/TLS |
+| `WITH_MBEDTLS` | `OFF` | Link against mbedTLS for SSL/TLS |
+| `WITH_NGHTTP2` | `OFF` | Link against nghttp2 for HTTP/2 |
+| `WITH_KCP` | `OFF` | Compile KCP reliable UDP support |
+| `WITH_IO_URING` | `OFF` | Use io_uring backend (Linux only) |
+| `ENABLE_UDS` | `OFF` | Enable Unix Domain Socket support |
+| `WITH_WEPOLL` | `ON` (Win) | Use IOCP via wepoll (Windows/mingw) |
+
+---
+
+## What gets installed
+
+After `make install` or `cmake --install`, the following are placed under `PREFIX` (default `/usr/local`):
+
+```
+/usr/local/
+├── include/
+│   └── hv/            # All public headers
+│       ├── hv.h       # Umbrella header (C utility layer)
+│       ├── hloop.h    # Event loop C API
+│       ├── hio.h      # I/O handle C API
+│       ├── TcpServer.h
+│       ├── HttpServer.h
+│       └── ...
+├── lib/
+│   ├── libhv.so       # Shared library (Linux/macOS)
+│   └── libhv.a        # Static library
+└── bin/               # Example binaries (if built)
+    ├── httpd
+    ├── curl
+    └── ...
+```
+
+Include the umbrella header `#include "hv/hv.h"` for the C utility layer, or include protocol-specific headers like `#include "hv/HttpServer.h"` for the C++ API.
+
+<Warning>
+On Linux, run `sudo ldconfig` after installing the shared library so the dynamic linker can find `libhv.so`.
+</Warning>

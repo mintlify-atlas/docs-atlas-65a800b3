@@ -1,0 +1,197 @@
+---
+title: Performance
+description: Benchmark results, throughput comparison tables, and tuning tips for maximising libhv performance.
+---
+
+libhv is designed to compete with the fastest async networking libraries available. This page documents measured benchmark results, explains how to reproduce them, and gives concrete advice for squeezing out maximum throughput in production.
+
+---
+
+## Pingpong echo-server benchmark
+
+The standard benchmark runs `4 threads × 1000 connections × 10 seconds` sending 1 KB buffers and measures sustained throughput in MB/s.
+
+### Results
+
+| Library | Throughput |
+|---|---|
+| **libhv** | **215 MB/s** |
+| libev | 210 MB/s |
+| poco | 165 MB/s |
+| libevent | 157 MB/s |
+| libuv | 156 MB/s |
+| asio | 132 MB/s |
+
+_Test conditions: 4 threads, 1000 connections, 10 s, 1 KB messages. Results from [GitHub Actions CI](https://github.com/ithewei/libhv/actions/workflows/benchmark.yml)._
+
+### Reproducing the benchmark
+
+```bash
+cd echo-servers
+./build.sh       # builds all echo servers from source
+./benchmark.sh   # runs pingpong_client against each server
+```
+
+Full output from a reference run:
+
+```
+libevent running on port 2001
+libev    running on port 2002
+libuv    running on port 2003
+libhv    running on port 2004
+asio     running on port 2005
+poco     running on port 2006
+
+==============2004=====================================
+[127.0.0.1:2004] 4 threads 1000 connections run 10s
+total readcount=2202271 readbytes=2255125504
+throughput = 215 MB/s
+```
+
+The `pingpong_client` binary is in `echo-servers/pingpong_client.cpp` and uses `EventLoopThreadPool` internally:
+
+```cpp
+EventLoopThreadPool pool(threads); // e.g. 4
+pool.start(true);
+
+for (int i = 0; i < connections; ++i) {
+    EventLoopPtr loop = pool.nextLoop();
+    loop->runInLoop(std::bind(start_connect, loop->loop()));
+}
+```
+
+---
+
+## TCP proxy benchmark (iperf)
+
+```bash
+iperf -s -p 5001 > /dev/null &
+bin/tcp_proxy_server 1212 127.0.0.1:5001 &
+
+# Direct path
+iperf -c 127.0.0.1 -p 5001 -l 8K
+# Through proxy
+iperf -c 127.0.0.1 -p 1212 -l 8K
+```
+
+| Path | Bandwidth |
+|---|---|
+| Direct (loopback) | 17.9 Gbit/s |
+| Through `tcp_proxy_server` | 10.2 Gbit/s |
+
+---
+
+## HTTP benchmark: libhv vs nginx
+
+libhv's built-in `wrk` tool (`examples/wrk.cpp`) benchmarks the HTTP server under sustained connection pressure:
+
+```bash
+# Start the server
+bin/httpd -s restart -d
+
+# Run the benchmark (1000 connections, 10 s, 4 threads)
+bin/wrk -c 1000 -d 10 -t 4 http://127.0.0.1:8080/
+
+# Or with wrk / ab
+wrk -c 100 -t 4 -d 10s http://127.0.0.1:8080/
+ab  -c 100 -n 100000   http://127.0.0.1:8080/
+```
+
+Measured head-to-head results are published in [GitHub Actions](https://github.com/ithewei/libhv/actions/workflows/benchmark.yml). libhv consistently matches or exceeds nginx throughput for small responses on the same hardware.
+
+---
+
+## Tuning tips
+
+### Thread count
+
+<Tip>
+Set `worker_threads` (or `setThreadNum`) to the number of CPU cores dedicated to I/O. On a 4-core machine, `setThreadNum(4)` is a good starting point. Oversubscribing (e.g. 16 threads on 4 cores) adds context-switch overhead without benefit.
+</Tip>
+
+```cpp
+HttpServer server;
+server.setThreadNum(std::thread::hardware_concurrency());
+server.run(":8080");
+```
+
+### Multi-process vs multi-thread
+
+For production HTTP serving, multi-process mode is the default recommendation:
+
+```ini
+# etc/httpd.conf
+worker_processes = auto   # one per CPU core
+worker_threads   = 1
+```
+
+Multi-process mode:
+- Isolates crashes to a single worker — others keep serving
+- The OS kernel balances `accept()` across processes via `SO_REUSEPORT`
+- No shared-memory hazards between workers
+
+Multi-thread mode reduces per-connection memory overhead and is better when workers need to share in-process state.
+
+### worker_connections
+
+```ini
+worker_connections = 2048
+```
+
+`max_connections = max(worker_processes, 1) × worker_threads × worker_connections`
+
+<Tip>
+Also raise the OS file-descriptor limit before increasing `worker_connections`:
+
+```bash
+ulimit -n 65536
+# or permanently in /etc/security/limits.conf
+```
+</Tip>
+
+### TCP_NODELAY
+
+Disable Nagle's algorithm for latency-sensitive applications. libhv exposes this via `hsocket.h`:
+
+```c
+#include "hsocket.h"
+
+// Disable Nagle (enable TCP_NODELAY) on a connected socket
+tcp_nodelay(hio_fd(io), 1);
+```
+
+The `pingpong_client` benchmark always enables `TCP_NODELAY`:
+
+```cpp
+tcp_nodelay(hio_fd(io), 1);
+hio_setcb_connect(io, on_connect);
+hio_connect(io);
+```
+
+### SO_REUSEPORT
+
+`SO_REUSEPORT` lets multiple sockets bind to the same port. libhv's multi-process mode uses this automatically so every worker process can call `accept()` without a single bottleneck.
+
+```c
+#include "hsocket.h"
+
+so_reuseport(sockfd, 1);
+```
+
+<Tip>
+On Linux kernels ≥ 3.9, `SO_REUSEPORT` distributes incoming connections across all bound sockets with kernel-level load balancing — no userspace lock required.
+</Tip>
+
+### Benchmark your own server
+
+Use the included `bin/wrk` or `echo-servers/pingpong_client` to stress-test your own servers:
+
+```bash
+# HTTP load test: 1000 connections, 4 threads, 10 seconds
+bin/wrk -c 1000 -d 10 -t 4 http://127.0.0.1:8080/
+
+# TCP pingpong: 1000 connections, 4 threads, 10 seconds, 4096-byte messages
+bin/pingpong_client -H 127.0.0.1 -p 1234 -c 1000 -d 10 -t 4 -b 4096
+```
+
+`pingpong_client` prints total read count, total bytes, and MB/s at the end — identical to the published benchmark numbers.
